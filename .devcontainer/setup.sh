@@ -16,10 +16,10 @@ composer require roots/bedrock-autoloader:@dev --no-interaction --no-progress
 php -r '
     $json = json_decode(file_get_contents("composer.json"), true);
     $key = "web/app/mu-plugins/{\$name}/";
-    $json["extra"]["installer-paths"][$key][] = "wpackagist-plugin/turn-comments-off";
+    $json["extra"]["installer-paths"][$key][] = "wp-plugin/turn-comments-off";
     file_put_contents("composer.json", json_encode($json, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
 '
-composer require wpackagist-plugin/turn-comments-off --no-interaction --no-progress
+composer require wp-plugin/turn-comments-off --no-interaction --no-progress
 
 # Update the bootstrap for v2 API
 cat > web/app/mu-plugins/bedrock-autoloader.php << 'BOOTSTRAP'
@@ -57,7 +57,7 @@ DB_HOST=database
 DB_PREFIX=wp_
 
 WP_ENV=development
-WP_HOME=http://web
+WP_HOME=http://bedrock.test
 WP_SITEURL=${WP_HOME}/wp
 
 AUTH_KEY='generateme'
@@ -72,7 +72,7 @@ ENV
 
 # Install WordPress
 wp core install \
-  --url=http://web \
+  --url=http://bedrock.test \
   --title=Bedrock \
   --admin_user=admin \
   --admin_password=admin \

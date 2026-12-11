@@ -8,5 +8,5 @@
 /.gitignore export-ignore
 /phpunit.xml export-ignore
 /playwright.config.cjs export-ignore
-/pint.json export-ignore
+/mago.toml export-ignore
 /README.md export-ignore

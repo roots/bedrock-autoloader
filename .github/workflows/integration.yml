@@ -1,17 +1,47 @@
 name: Integration
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - master
+  push:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  COMPOSE_FILE: .devcontainer/docker-compose.yml
 
 jobs:
   e2e:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
 
-      - name: Start dev container and test
-        uses: devcontainers/ci@v0.3
-        with:
-          configFile: .devcontainer/devcontainer.json
-          runCmd: |
-            .devcontainer/setup.sh
-            WP_HOME=http://web npx playwright test --config=playwright.config.cjs
+      # Runs the dev container's services directly with Docker Compose. The
+      # devcontainer CLI builds from a generated Dockerfile outside the build
+      # context, which Compose before 5.7.0 refuses to read.
+      - name: Start containers
+        run: docker compose up --detach --build --wait
+
+      - name: Set up Bedrock
+        run: docker compose exec -T app .devcontainer/setup.sh
+
+      - name: Run Playwright
+        run: docker compose exec -T -e WP_HOME=http://bedrock.test app npx playwright test --config=playwright.config.cjs
+
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs
+
+      - name: Stop containers
+        if: always()
+        run: docker compose down --volumes
