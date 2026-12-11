@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://packagist.org/packages/roots/bedrock-autoloader"><img alt="Packagist" src="https://img.shields.io/packagist/v/roots/bedrock-autoloader.svg?style=flat-square"></a>
   <a href="https://packagist.org/packages/roots/bedrock-autoloader"><img alt="Packagist Downloads" src="https://img.shields.io/packagist/dt/roots/bedrock-autoloader?label=downloads&colorB=2b3072&colorA=525ddc&style=flat-square"></a>
-  <a href="https://github.com/roots/bedrock-autoloader/actions/workflows/tests.yml"><img alt="Build Status" src="https://img.shields.io/github/actions/workflow/status/roots/bedrock-autoloader/tests.yml?branch=main&logo=github&label=CI&style=flat-square"></a>
+  <a href="https://github.com/roots/bedrock-autoloader/actions/workflows/main.yml"><img alt="Build Status" src="https://img.shields.io/github/actions/workflow/status/roots/bedrock-autoloader/main.yml?branch=master&logo=github&label=CI&style=flat-square"></a>
   <a href="https://twitter.com/rootswp"><img alt="Follow Roots" src="https://img.shields.io/badge/follow%20@rootswp-1da1f2?logo=twitter&logoColor=ffffff&message=&style=flat-square"></a>
   <a href="https://github.com/sponsors/roots"><img src="https://img.shields.io/badge/sponsor%20roots-525ddc?logo=github&style=flat-square&logoColor=ffffff&message=" alt="Sponsor Roots"></a>
 </p>

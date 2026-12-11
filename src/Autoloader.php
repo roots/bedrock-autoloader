@@ -55,10 +55,7 @@ class Autoloader
             $this->loadPlugins();
         }
 
-        return array_map(
-            fn ($plugin) => $this->muPluginDir.'/'.$plugin,
-            $this->selectedPluginEntryPoints ?? []
-        );
+        return array_map(fn ($plugin) => $this->muPluginDir . '/' . $plugin, $this->selectedPluginEntryPoints ?? []);
     }
 
     /**
@@ -70,8 +67,16 @@ class Autoloader
         $this->validatePlugins();
         $this->countPlugins();
 
-        $filtered = apply_filters('bedrock_autoloader_load_plugins', array_keys($this->cache['plugins']), $this->cache['plugins']);
-        $this->selectedPluginEntryPoints = array_values(array_intersect((array) $filtered, array_keys($this->cache['plugins'])));
+        $filtered = apply_filters(
+            'bedrock_autoloader_load_plugins',
+            array_keys($this->cache['plugins']),
+            $this->cache['plugins'],
+        );
+        // Every entry left compares equal to a plugin path, so it can be cast to that string.
+        $this->selectedPluginEntryPoints = array_map(
+            strval(...),
+            array_values(array_intersect((array) $filtered, array_keys($this->cache['plugins']))),
+        );
     }
 
     /**
@@ -129,7 +134,11 @@ class Autoloader
     {
         $cache = get_site_option('bedrock_autoloader');
 
-        if ($cache === false || (isset($cache['plugins'], $cache['count']) && $this->countPluginDirs($cache['plugins']) !== $cache['count'])) {
+        if (
+            $cache === false
+            || isset($cache['plugins'], $cache['count'])
+            && $this->countPluginDirs($cache['plugins']) !== $cache['count']
+        ) {
             $this->updateCache();
 
             return;
@@ -147,18 +156,20 @@ class Autoloader
      */
     private function discoverPlugins()
     {
-        require_once ABSPATH.'wp-admin/includes/plugin.php';
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
 
         $plugins = [];
 
-        foreach ((array) glob($this->muPluginDir.'/*/*.php', GLOB_NOSORT) as $file) {
+        foreach ((array) glob($this->muPluginDir . '/*/*.php', GLOB_NOSORT) as $file) {
             $data = get_plugin_data($file, false, false);
 
+            // Same check as WordPress's get_plugins()
+            // @mago-expect lint:no-empty
             if (empty($data['Name'])) {
                 continue;
             }
 
-            $relativePath = basename(dirname($file)).'/'.basename($file);
+            $relativePath = basename(dirname($file)) . '/' . basename($file);
             $plugins[$relativePath] = $data;
         }
 
@@ -181,9 +192,9 @@ class Autoloader
         $newPlugins = array_intersect_key(
             array_merge(
                 (array) get_site_option('bedrock_autoloader_new_plugins', []),
-                $rebuild ? $plugins : array_diff_key($plugins, $this->cache['plugins'])
+                $rebuild ? $plugins : array_diff_key($plugins, $this->cache['plugins']),
             ),
-            $plugins
+            $plugins,
         );
         $this->count = $this->countPluginDirs($plugins);
         $this->cache = ['plugins' => $plugins, 'count' => $this->count];
@@ -206,10 +217,10 @@ class Autoloader
         $newPlugins = (array) get_site_option('bedrock_autoloader_new_plugins', []);
         $newPluginsKeys = array_keys($newPlugins);
         foreach ($newPluginsKeys as $plugin_file) {
-            if (! in_array($plugin_file, $this->loadedPluginEntryPoints)) {
+            if (! in_array($plugin_file, $this->loadedPluginEntryPoints, true)) {
                 continue;
             }
-            do_action('activate_'.$plugin_file);
+            do_action('activate_' . $plugin_file);
             unset($newPlugins[$plugin_file]);
         }
         update_site_option('bedrock_autoloader_new_plugins', $newPlugins);
@@ -220,11 +231,14 @@ class Autoloader
      */
     private function validatePlugins()
     {
-        foreach ($this->cache['plugins'] as $plugin_file => $plugin_info) {
-            if (! file_exists($this->muPluginDir.'/'.$plugin_file)) {
-                $this->updateCache();
-                break;
+        // A malformed cache has no plugins to check; countPlugins() rebuilds it.
+        foreach (array_keys((array) ($this->cache['plugins'] ?? [])) as $plugin_file) {
+            if (file_exists($this->muPluginDir . '/' . $plugin_file)) {
+                continue;
             }
+
+            $this->updateCache();
+            break;
         }
     }
 

@@ -1,0 +1,23 @@
+php-version = "8.3"
+
+[source]
+paths = ["src/", "tests/"]
+
+[formatter]
+print-width = 120
+null-type-hint = "question"
+space-before-arrow-function-parameter-list-parenthesis = true
+space-after-logical-not-unary-prefix-operator = true
+sort-uses = true
+
+[linter.rules]
+cyclomatic-complexity = { threshold = 1000, method-threshold = 10 } # per method; a per-class score just counts methods
+too-many-methods = { threshold = 20 } # one small class; splitting it would only spread its state around
+no-global = { enabled = false } # WordPress builds the admin plugin list from $GLOBALS['plugins']
+function-name = { enabled = false } # test helpers use camelCase
+kan-defect = { enabled = false }
+literal-named-argument = { enabled = false }
+no-isset = { enabled = false } # isset() is the correct way to check array key existence
+no-shorthand-ternary = { enabled = false }
+prefer-static-closure = { enabled = false }
+strict-types = { enabled = false }
