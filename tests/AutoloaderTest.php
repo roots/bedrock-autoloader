@@ -160,6 +160,258 @@ describe('cache', function () {
     ]);
 });
 
+describe('change detection', function () {
+    it('reads no plugin headers while nothing changes', function () {
+        $dir = muPlugins([
+            'a/a.php' => plugin('A'),
+            'b/b.php' => plugin('B'),
+            'b/helpers.php' => "<?php\n",
+            'top-level.php' => plugin('Top level'),
+        ]);
+        request($dir);
+
+        $result = request($dir);
+
+        expect($result['loaded'])->toBe(['a/a.php', 'b/b.php']);
+        expect($result['headerReads'])->toBe(0);
+        expect($result['writes'])->toBe([]);
+    });
+
+    it('picks up a new plugin file in an existing directory', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        writeFile($dir, 'a/extra.php', plugin('A extra'));
+        $result = request($dir);
+
+        expect($result['loaded'])->toBe(['a/a.php', 'a/extra.php']);
+        expect($result['activated'])->toBe(['a/extra.php']);
+    });
+
+    it('picks up a plugin added in a release swapped in with a symlink', function () {
+        // Like Trellis and Capistrano deploys: mu-plugins points into the current release
+        $releases = muPlugins([
+            'one/a/a.php' => plugin('A'),
+            'two/a/a.php' => plugin('A'),
+            'two/b/b.php' => plugin('B'),
+        ]);
+        $dir = "{$releases}/current";
+        symlink("{$releases}/one", $dir);
+        request($dir);
+
+        // Swapped by another process, so PHP's own path caches aren't cleared
+        exec('ln -sfn ' . escapeshellarg("{$releases}/two") . ' ' . escapeshellarg($dir));
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/b.php']);
+    });
+
+    it('picks up a plugin added while the cache is rebuilt', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+
+        // The plugin appears after the directory was listed, while headers are read
+        WordPress::$onHeaderRead = function (string $file) use ($dir): void {
+            if (str_ends_with($file, '/b/b.php') && ! is_dir("{$dir}/c")) {
+                writeFile($dir, 'c/c.php', plugin('C'));
+            }
+        };
+
+        $first = request($dir);
+        $second = request($dir);
+
+        expect($first['loaded'])->toBe(['a/a.php', 'b/b.php']);
+        expect($second['loaded'])->toBe(['a/a.php', 'b/b.php', 'c/c.php']);
+    });
+});
+
+describe('files without a plugin header', function () {
+    it('reads a new file without a plugin header once', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        writeFile($dir, 'a/helpers.php', "<?php\n");
+        $first = request($dir);
+        $second = request($dir);
+
+        expect($first['loaded'])->toBe(['a/a.php']);
+        expect($first['headerReads'])->toBe(1);
+        expect($first['writes'])->toBe(['bedrock_autoloader']);
+        expect($second['headerReads'])->toBe(0);
+        expect($second['writes'])->toBe([]);
+    });
+
+    it('notices a plugin header added to a file it read before', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => "<?php\n"]);
+        request($dir);
+
+        writeFile($dir, 'b/b.php', plugin('B'));
+        $result = request($dir);
+
+        expect($result['loaded'])->toBe(['a/a.php', 'b/b.php']);
+        expect($result['activated'])->toBe(['b/b.php']);
+    });
+
+    it('keeps reading a recently modified file until it settles', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        // Still being written: no header yet
+        writeFile($dir, 'b/b.php', "<?php\n", age: 0);
+        $first = request($dir);
+
+        writeFile($dir, 'b/b.php', "<?php\n\n", age: 0);
+        $second = request($dir);
+
+        expect($first['writes'])->toBe([]);
+        expect($second['headerReads'])->toBe(1);
+        expect($second['writes'])->toBe([]);
+    });
+
+    it('remembers a file once it has settled', function (int $age, int $laterReads) {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        writeFile($dir, 'a/helpers.php', "<?php\n", age: $age);
+        request($dir);
+
+        expect(request($dir)['headerReads'])->toBe($laterReads);
+    })->with([
+        'modified 30 seconds ago' => [30, 1],
+        'modified 90 seconds ago' => [90, 0],
+        'dated a year ahead' => [-365 * 86_400, 0],
+    ]);
+
+    it('does not remember a file that changes while its header is read', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => "<?php\n"]);
+        request($dir);
+        writeFile($dir, 'b/b.php', str_pad("<?php\n", strlen(plugin('B'))));
+
+        // Replaced by a plugin of the same size, the way rsync does, after the header was read
+        WordPress::$onHeaderRead = function (string $file) use ($dir): void {
+            if (str_ends_with($file, '/b/b.php')) {
+                writeFile($dir, 'b/b.tmp', plugin('B'));
+                rename("{$dir}/b/b.tmp", "{$dir}/b/b.php");
+                WordPress::$onHeaderRead = null;
+            }
+        };
+        request($dir);
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/b.php']);
+    });
+
+    it('does not remember a file it cannot read', function () {
+        if (function_exists('posix_getuid') && posix_getuid() === 0) {
+            $this->markTestSkipped('root can read any file');
+        }
+
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        chmod("{$dir}/b/b.php", 0o000);
+        request($dir);
+
+        chmod("{$dir}/b/b.php", 0o644);
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/b.php']);
+    });
+});
+
+describe('servers sharing a database', function () {
+    it('stops rewriting the cache when servers hold different files', function () {
+        // Five servers sharing one database, each with its own version of a file
+        $servers = array_map(
+            static fn (int $version): string => muPlugins([
+                'a/a.php' => plugin('A', "{$version}.0.0"),
+                'b/b.php' => plugin('B'),
+                'b/uninstall.php' => "<?php\n" . str_repeat("// Version {$version}\n", $version),
+            ]),
+            range(1, 5),
+        );
+
+        array_map(request(...), $servers);
+        $later = [...array_map(request(...), $servers), ...array_map(request(...), $servers)];
+
+        foreach ($later as $result) {
+            expect($result['loaded'])->toBe(['a/a.php', 'b/b.php']);
+            expect($result['headerReads'])->toBe(0);
+            expect($result['writes'])->toBe([]);
+        }
+    });
+
+    it('keeps the sizes other servers remembered when it rebuilds the cache', function () {
+        $old = muPlugins(['a/a.php' => plugin('A'), 'a/helpers.php' => "<?php\n"]);
+        $new = muPlugins(['a/a.php' => plugin('A'), 'a/helpers.php' => "<?php\n// Version 2\n"]);
+        request($old);
+        request($new);
+
+        // A plugin is added on both servers; the first to see it rebuilds the cache
+        writeFile($old, 'c/c.php', plugin('C'));
+        writeFile($new, 'c/c.php', plugin('C'));
+        request($new);
+        $result = request($old);
+
+        expect($result['loaded'])->toBe(['a/a.php', 'c/c.php']);
+        expect($result['headerReads'])->toBe(0);
+        expect($result['writes'])->toBe([]);
+    });
+
+    it('forgets sizes no server has remembered for an hour', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'a/helpers.php' => "<?php\n"]);
+        request($dir);
+        $size = filesize("{$dir}/a/helpers.php");
+        WordPress::$options['bedrock_autoloader']['ignored']['a/helpers.php'] = [
+            $size => time() - 7200,
+            1 => time() - 7200,
+            2 => time() - 60,
+        ];
+        WordPress::$options['bedrock_autoloader']['ignored']['gone/gone.php'] = [3 => time() - 7200];
+
+        // Remembering a new file writes the cache, which forgets the old sizes
+        writeFile($dir, 'a/compat.php', "<?php\n");
+        request($dir);
+
+        expect(WordPress::$options['bedrock_autoloader']['ignored'])->toHaveKeys(['a/helpers.php', 'a/compat.php']);
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['ignored']['a/helpers.php']))->toBe([$size, 2]);
+        expect(WordPress::$options['bedrock_autoloader']['ignored'])->not->toHaveKey('gone/gone.php');
+    });
+});
+
+describe('earlier versions', function () {
+    it('rebuilds a cache from an earlier version once, without activations', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        // As written by a version that doesn't remember files without a plugin header
+        unset(WordPress::$options['bedrock_autoloader']['ignored']);
+
+        $first = request($dir);
+        $second = request($dir);
+
+        expect($first['loaded'])->toBe(['a/a.php']);
+        expect($first['activated'])->toBe([]);
+        expect(WordPress::$options['bedrock_autoloader'])->toHaveKey('ignored');
+        expect($second['headerReads'])->toBe(0);
+    });
+
+    it('keeps the cache readable by earlier versions', function () {
+        $dir = muPlugins([
+            'a/a.php' => plugin('A'),
+            'a/extra.php' => plugin('A extra'),
+            'b/b.php' => plugin('B'),
+            'b/helpers.php' => "<?php\n",
+        ]);
+        request($dir);
+
+        // Earlier versions rebuild the cache on every request unless 'count'
+        // is the number of plugin directories, and read plugin data from 'plugins'
+        expect(WordPress::$options['bedrock_autoloader'])->toMatchArray([
+            'plugins' => [
+                'a/a.php' => ['Name' => 'A', 'Version' => '1.0.0'],
+                'a/extra.php' => ['Name' => 'A extra', 'Version' => '1.0.0'],
+                'b/b.php' => ['Name' => 'B', 'Version' => '1.0.0'],
+            ],
+            'count' => 2,
+        ]);
+    });
+});
+
 describe('bedrock_autoloader_load_plugins filter', function () {
     it('receives the entry points and their plugin data', function () {
         $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);

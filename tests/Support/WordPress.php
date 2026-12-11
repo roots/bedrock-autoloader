@@ -10,6 +10,8 @@ declare(strict_types=1);
  * get_plugin_data() and get_mu_plugins() live in
  * tests/fixtures/wp/wp-admin/includes/plugin.php, as they do in WordPress.
  */
+// One static property per piece of WordPress state the tests control or inspect.
+// @mago-expect lint:too-many-properties
 final class WordPress
 {
     /** @var array<string, mixed> */
@@ -26,6 +28,9 @@ final class WordPress
 
     /** @var int Plugin headers read during the current request */
     public static int $headerReads = 0;
+
+    /** @var (callable(string): void)|null Called with the path of each file after its plugin header is read */
+    public static $onHeaderRead = null;
 
     public static bool $admin = false;
 
@@ -49,6 +54,7 @@ final class WordPress
         self::$screen = 'plugins';
         self::$canActivatePlugins = true;
         self::$muPluginDir = '';
+        self::$onHeaderRead = null;
         self::newRequest();
         unset($GLOBALS['plugins']);
     }

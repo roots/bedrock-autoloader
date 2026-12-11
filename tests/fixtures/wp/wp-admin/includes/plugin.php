@@ -15,7 +15,16 @@ function get_plugin_data(string $plugin_file, bool $markup = true, bool $transla
 {
     WordPress::$headerReads++;
 
+    // WordPress warns and finds no header in a file it can't read.
+    if (! is_readable($plugin_file)) {
+        return ['Name' => '', 'Version' => ''];
+    }
+
     $contents = str_replace("\r", "\n", (string) file_get_contents($plugin_file, false, null, 0, 8 * 1024));
+
+    if (WordPress::$onHeaderRead) {
+        (WordPress::$onHeaderRead)($plugin_file);
+    }
     $header = static function (string $name) use ($contents): string {
         if (! preg_match(
             '/^(?:[ \t]*<\?(?:php)?)?[ \t\/*#@]*' . preg_quote($name, '/') . ':(.*)$/mi',
