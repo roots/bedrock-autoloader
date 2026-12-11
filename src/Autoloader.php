@@ -11,19 +11,27 @@ namespace Roots\Bedrock\Autoloader;
  */
 class Autoloader
 {
-    /** @var int Seconds a file must go unmodified before it can be remembered as not a plugin */
+    /** @var int Seconds a file must go unmodified before its size is remembered */
     private const SETTLE_SECONDS = 60;
 
     /** @var int Seconds a size another server remembered is kept after it was last remembered */
     private const RETAIN_SECONDS = 3600;
 
+    /** @var int Seconds a plugin no server has reported is kept, so it isn't treated as new if it comes back */
+    private const PLUGIN_RETAIN_SECONDS = 86_400;
+
     /**
      * @var array Store Autoloader cache and site option
      *
-     * plugins: plugin data keyed by relative path; count: number of plugin
-     * directories; ignored: for files known to have no plugin header, keyed by
-     * relative path, the time each of their known sizes was remembered, keyed
-     * by size.
+     * The cache describes the files of every server sharing the database:
+     *
+     * - plugins: plugin data keyed by relative path
+     * - count: number of plugin directories, read by earlier versions
+     * - seen: when each plugin was last reported by a server that has it,
+     *   keyed by relative path
+     * - sizes: when each known size of each plugin file was remembered,
+     *   keyed by relative path, then by size
+     * - ignored: the same for files without a plugin header
      */
     private $cache;
 
@@ -33,8 +41,11 @@ class Autoloader
     /** @var array Autoloaded mu-plugins */
     private $muPlugins;
 
-    /** @var int Number of plugins */
-    private $count;
+    /** @var array Plugin data of the plugins this server has, keyed by relative path */
+    private $localPlugins = [];
+
+    /** @var array<string, array|null> Stats of this server's candidate files, see fileStat() */
+    private $stats = [];
 
     /** @var array Plugins selected for loading after discovery and filtering */
     private $selectedPluginEntryPoints;
@@ -81,19 +92,18 @@ class Autoloader
         // because discovery used to run on every request. Keep loading it.
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
 
-        $this->checkCache();
-        $this->validatePlugins();
-        $this->checkCandidates();
+        $this->cache = $this->normalize(get_site_option('bedrock_autoloader'));
+        $this->scan();
 
         $filtered = apply_filters(
             'bedrock_autoloader_load_plugins',
-            array_keys($this->cache['plugins']),
-            $this->cache['plugins'],
+            array_keys($this->localPlugins),
+            $this->localPlugins,
         );
         // Every entry left compares equal to a plugin path, so it can be cast to that string.
         $this->selectedPluginEntryPoints = array_map(
             strval(...),
-            array_values(array_intersect((array) $filtered, array_keys($this->cache['plugins']))),
+            array_values(array_intersect((array) $filtered, array_keys($this->localPlugins))),
         );
     }
 
@@ -118,6 +128,8 @@ class Autoloader
     /**
      * Filter show_advanced_plugins to display the autoloaded plugins.
      *
+     * Reads every candidate file's header again, so the list is current.
+     *
      * @param  $show  bool Whether to show the advanced plugins for the specified plugin type.
      * @param  $type  string The plugin type, i.e., `mustuse` or `dropins`
      * @return bool We return `false` to prevent WordPress from overriding our work
@@ -132,13 +144,15 @@ class Autoloader
             return $show;
         }
 
-        $this->updateCache();
+        $this->localPlugins = [];
+        $this->read(array_keys($this->stats));
+        $this->muPlugins = get_mu_plugins();
 
         $this->autoPlugins = array_map(function ($auto_plugin) {
             $auto_plugin['Name'] .= ' *';
 
             return $auto_plugin;
-        }, $this->autoPlugins);
+        }, $this->localPlugins);
 
         $GLOBALS['plugins']['mustuse'] = array_unique(array_merge($this->autoPlugins, $this->muPlugins), SORT_REGULAR);
 
@@ -146,30 +160,70 @@ class Autoloader
     }
 
     /**
-     * This sets the cache or calls for an update
+     * Find the plugins this server has.
+     *
+     * A file is trusted to be a plugin, or not, while its size is one
+     * remembered for it as such; any other file has its header read. So
+     * nothing is read while nothing changes, and a header added or removed
+     * is noticed unless the file keeps the same size (the plugins screen
+     * reads every header again). Plugins only other servers have (e.g.
+     * during a rolling deploy that adds or removes one) are skipped, not
+     * dropped, so servers holding different files don't rewrite the cache.
      */
-    private function checkCache()
+    private function scan()
     {
-        $cache = get_site_option('bedrock_autoloader');
+        $candidates = $this->findCandidates();
+        $this->stats = array_combine($candidates, array_map($this->fileStat(...), $candidates));
 
-        if (
-            $cache === false
-            || isset($cache['plugins'], $cache['count'])
-            && $this->countPluginDirs($cache['plugins']) !== $cache['count']
-        ) {
-            $this->updateCache();
+        $unknown = [];
 
+        foreach ($this->stats as $file => $stat) {
+            if (isset($this->cache['plugins'][$file]) && $this->isKnownSize('sizes', $file, $stat)) {
+                $this->localPlugins[$file] = $this->cache['plugins'][$file];
+                continue;
+            }
+
+            if (! $this->isKnownSize('ignored', $file, $stat)) {
+                $unknown[] = $file;
+            }
+        }
+
+        $this->read($unknown);
+    }
+
+    /**
+     * Read the headers of the given files, then record what this server has,
+     * if there's anything new to record or its plugins are due to be reported.
+     *
+     * @param  array<string>  $files  Relative paths of candidate files
+     */
+    private function read(array $files)
+    {
+        $plugins = $files === [] ? [] : $this->discoverPlugins($files);
+        $sizes = $this->settledSizes($files);
+
+        $this->localPlugins = array_merge($this->localPlugins, $plugins);
+        ksort($this->localPlugins);
+
+        $stale = time() - intdiv(self::PLUGIN_RETAIN_SECONDS, 2);
+        $unreported = array_filter(
+            array_keys($this->localPlugins),
+            fn ($file) => (int) ($this->cache['seen'][$file] ?? 0) <= $stale,
+        );
+
+        // A plugin new to the cache has not been reported either
+        if ($sizes === [] && $unreported === []) {
             return;
         }
 
-        $this->cache = $cache;
+        $this->save(array_intersect_key($sizes, $plugins), array_diff_key($sizes, $plugins));
     }
 
     /**
      * Discover autoloadable plugins in the mu-plugins directory.
      *
-     * Reads the header of every candidate file in the mu-plugin subdirectories
-     * and keeps the ones with a valid plugin header.
+     * Reads the header of each candidate file and keeps the ones with a
+     * valid plugin header.
      *
      * @param  array<string>  $candidates  Relative candidate paths from findCandidates()
      * @return array Plugin data keyed by relative path (e.g. 'plugin-dir/plugin-file.php')
@@ -197,8 +251,6 @@ class Autoloader
             $plugins[$relativePath] = $data;
         }
 
-        ksort($plugins);
-
         return $plugins;
     }
 
@@ -217,28 +269,26 @@ class Autoloader
     }
 
     /**
-     * Remember the current size of files that have no plugin header.
+     * Pick the files whose current size can be remembered.
      *
-     * A file is read again whenever its size isn't one remembered for it, so a
-     * plugin header added to it later is noticed. Servers running different
-     * versions of a file (e.g. old and new pods during a rolling deploy) each
-     * add their own size, so none of them keeps rewriting the cache.
+     * Servers running different versions of a file (e.g. old and new pods
+     * during a rolling deploy) each add their own size, so none of them keeps
+     * rewriting the cache.
      *
      * A file is left out, and read again on a later request, if it changed
      * while its header was being read, can't be read, or was modified in the
      * last minute and so may still be being written (e.g. by an in-place deploy).
      *
-     * @param  array  $ignored  Remembered sizes, see $cache
-     * @param  array<string, array|null>  $before  File stats taken before the headers were read
-     * @param  array<string>  $files  Relative paths of files found to have no plugin header
-     * @return array Remembered sizes, see $cache
+     * @param  array<string>  $files  Relative paths of files whose header was read
+     * @return array<string, int> Sizes to remember, keyed by relative path
      */
-    private function rememberIgnored(array $ignored, array $before, array $files): array
+    private function settledSizes(array $files): array
     {
         $now = time();
+        $sizes = [];
 
         foreach ($files as $file) {
-            $stat = $before[$file] ?? null;
+            $stat = $this->stats[$file] ?? null;
 
             if (
                 $stat === null
@@ -249,98 +299,177 @@ class Autoloader
                 continue;
             }
 
-            $sizes = is_array($ignored[$file] ?? null) ? $ignored[$file] : [];
-
-            if (! isset($sizes[$stat['size']])) {
-                $sizes[$stat['size']] = $now;
-                $ignored[$file] = $sizes;
-            }
+            $sizes[$file] = $stat['size'];
         }
 
-        return $ignored;
+        return $sizes;
     }
 
     /**
-     * Forget sizes that no server has remembered within the last hour, other
-     * than the current size of this server's files, so files that are gone or
-     * changed long ago don't build up between rebuilds.
+     * Add sizes to the remembered ones and drop the ones just found to be
+     * wrong, then forget sizes that no server has remembered within the last
+     * hour, other than the current size of this server's files, so files that
+     * are gone or changed long ago don't build up.
      *
-     * @param  array  $ignored  Remembered sizes, see $cache
-     * @param  array<string, array|null>  $stats  Current stats of this server's files
+     * @param  array  $remembered  Remembered sizes, see $cache
+     * @param  array<string, int>  $sizes  Sizes to remember, keyed by relative path
+     * @param  array<string, int>  $wrong  Sizes to drop, keyed by relative path
      * @return array Remembered sizes, see $cache
      */
-    private function forgetOld(array $ignored, array $stats): array
+    private function rememberSizes(array $remembered, array $sizes, array $wrong): array
+    {
+        $now = time();
+        $remembered = array_map(static fn ($times) => is_array($times) ? $times : [], $remembered);
+
+        foreach ($wrong as $file => $size) {
+            unset($remembered[$file][$size]);
+        }
+
+        foreach ($sizes as $file => $size) {
+            $remembered[$file][$size] ??= $now;
+        }
+
+        foreach ($remembered as $file => $times) {
+            $remembered[$file] = $this->forgetOldSizes($file, $times);
+        }
+
+        return array_filter($remembered);
+    }
+
+    /**
+     * @param  array<int, int>  $times  When each size of a file was remembered, keyed by size
+     * @return array<int, int>
+     */
+    private function forgetOldSizes(string $file, array $times): array
     {
         $threshold = time() - self::RETAIN_SECONDS;
 
-        foreach ($ignored as $file => $sizes) {
-            if (! is_array($sizes)) {
-                unset($ignored[$file]);
-                continue;
-            }
-
-            foreach ($sizes as $size => $remembered) {
-                if ($size === ($stats[$file]['size'] ?? null) || (int) $remembered > $threshold) {
-                    continue;
-                }
-
-                unset($ignored[$file][$size]);
-            }
-
-            if ($ignored[$file] === []) {
-                unset($ignored[$file]);
-            }
-        }
-
-        return $ignored;
+        return array_filter(
+            $times,
+            fn ($time, $size) => $size === ($this->stats[$file]['size'] ?? null) || (int) $time > $threshold,
+            ARRAY_FILTER_USE_BOTH,
+        );
     }
 
     /**
-     * Get the plugins and mu-plugins from the mu-plugin path and remove duplicates.
-     * Check cache against current plugins for newly activated plugins.
-     * After that, we can update the cache.
+     * Write the cache: what's stored now, merged with what this server has.
+     *
+     * The stored cache is read again first, since another server may have
+     * changed it during this request, so nothing it added is lost. Plugins
+     * this server has are added and reported about twice a day; plugins no
+     * server has reported for a day are dropped. Plugins new to every server
+     * wait for their activation hooks.
+     *
+     * @param  array<string, int>  $pluginSizes  Sizes of plugin files to remember
+     * @param  array<string, int>  $ignoredSizes  Sizes of files without a plugin header to remember
      */
-    private function updateCache()
+    private function save(array $pluginSizes, array $ignoredSizes)
     {
-        // List and stat files before reading headers, so a file that appears or
-        // changes in between is read again on the next request.
-        $candidates = $this->findCandidates();
-        $stats = array_combine($candidates, array_map($this->fileStat(...), $candidates));
+        $stored = $this->normalize($this->freshOption('bedrock_autoloader'));
 
-        $this->autoPlugins = $this->discoverPlugins($candidates);
-        $this->muPlugins = get_mu_plugins();
-        $plugins = array_diff_key($this->autoPlugins, $this->muPlugins);
-        $rebuild = ! is_array($this->cache['plugins'] ?? null);
-        $newPlugins = array_intersect_key(
-            array_merge(
-                (array) get_site_option('bedrock_autoloader_new_plugins', []),
-                $rebuild ? $plugins : array_diff_key($plugins, $this->cache['plugins']),
-            ),
-            $plugins,
-        );
-        $this->count = $this->countPluginDirs($plugins);
+        // New to every server: neither stored now nor when this request started,
+        // so a plugin another server's write dropped meanwhile isn't new again
+        $new = array_diff_key($this->localPlugins, $stored['plugins'], $this->cache['plugins']);
+
+        [$plugins, $seen] = $this->report(array_merge($stored['plugins'], $this->localPlugins), $stored['seen']);
+
+        ksort($plugins);
+        ksort($seen);
+
         $this->cache = [
             'plugins' => $plugins,
-            'count' => $this->count,
-            // Keep the sizes other servers remembered
-            'ignored' => $this->forgetOld(
-                $this->rememberIgnored(
-                    (array) ($this->cache['ignored'] ?? []),
-                    $stats,
-                    array_values(array_diff($candidates, array_keys($this->autoPlugins))),
-                ),
-                $stats,
-            ),
+            'count' => $this->countPluginDirs($plugins),
+            'seen' => $seen,
+            'sizes' => $this->rememberSizes($stored['sizes'], $pluginSizes, $ignoredSizes),
+            'ignored' => $this->rememberSizes($stored['ignored'], $ignoredSizes, $pluginSizes),
         ];
-
         update_site_option('bedrock_autoloader', $this->cache);
-        update_site_option('bedrock_autoloader_new_plugins', $newPlugins);
+
+        // Pending activations change only when plugins are added or dropped
+        if ($new === [] && array_diff_key($stored['plugins'], $plugins) === []) {
+            return;
+        }
+
+        $pending = $this->freshOption('bedrock_autoloader_new_plugins');
+        update_site_option('bedrock_autoloader_new_plugins', array_intersect_key(
+            array_merge(is_array($pending) ? $pending : [], $new),
+            $plugins,
+        ));
+    }
+
+    /**
+     * Report the plugins this server has, if not reported in the last 12
+     * hours, and drop plugins no server has reported for a day.
+     *
+     * @param  array  $plugins  Plugin data keyed by relative path
+     * @param  array  $seen  When each plugin was last reported, see $cache
+     * @return array{0: array, 1: array} The plugins and when each was last reported
+     */
+    private function report(array $plugins, array $seen): array
+    {
+        $now = time();
+        $seen = array_intersect_key($seen, $plugins) + array_fill_keys(array_keys($plugins), $now);
+
+        foreach ($seen as $file => $time) {
+            $local = isset($this->localPlugins[$file]);
+
+            if ($local && (int) $time <= ($now - intdiv(self::PLUGIN_RETAIN_SECONDS, 2))) {
+                $seen[$file] = $now;
+            }
+
+            if (! $local && (int) $time <= ($now - self::PLUGIN_RETAIN_SECONDS)) {
+                unset($plugins[$file], $seen[$file]);
+            }
+        }
+
+        return [$plugins, $seen];
+    }
+
+    /**
+     * Fill in what's missing or malformed in a stored cache.
+     *
+     * @return array{plugins: array, seen: array, sizes: array, ignored: array}
+     */
+    private function normalize(mixed $cache): array
+    {
+        $normalized = [];
+
+        foreach (['plugins', 'seen', 'sizes', 'ignored'] as $key) {
+            $normalized[$key] = is_array($cache[$key] ?? null) ? $cache[$key] : [];
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * Read an option as stored now, rather than as cached earlier in this request.
+     *
+     * Single site options are kept out of autoloaded options by
+     * update_site_option(), so dropping the cached copy is enough.
+     */
+    private function freshOption(string $option): mixed
+    {
+        $network = get_current_network_id();
+
+        wp_cache_delete("{$network}:notoptions", 'site-options');
+        wp_cache_delete("{$network}:{$option}", 'site-options');
+
+        if (! is_multisite()) {
+            wp_cache_delete($option, 'options');
+            wp_cache_delete('notoptions', 'options');
+        }
+
+        return get_site_option($option);
     }
 
     /**
      * This accounts for the plugin hooks that would run if the plugins were
      * loaded as usual. Plugins are removed by deletion, so there's no way
      * to deactivate or uninstall.
+     *
+     * A pending activation is read again and written off the list before its
+     * hook runs, so other servers loading the plugin at about the same time
+     * are unlikely to run it too.
      */
     public function pluginHooks()
     {
@@ -348,31 +477,24 @@ class Autoloader
             return;
         }
 
-        $newPlugins = (array) get_site_option('bedrock_autoloader_new_plugins', []);
-        $newPluginsKeys = array_keys($newPlugins);
-        foreach ($newPluginsKeys as $plugin_file) {
-            if (! in_array($plugin_file, $this->loadedPluginEntryPoints, true)) {
-                continue;
-            }
-            do_action('activate_' . $plugin_file);
-            unset($newPlugins[$plugin_file]);
+        $pending = get_site_option('bedrock_autoloader_new_plugins', []);
+
+        if (! is_array($pending) || array_intersect(array_keys($pending), $this->loadedPluginEntryPoints) === []) {
+            return;
         }
-        update_site_option('bedrock_autoloader_new_plugins', $newPlugins);
-    }
 
-    /**
-     * Check that the plugin file exists, if it doesn't update the cache.
-     */
-    private function validatePlugins()
-    {
-        // A malformed cache has no plugins to check; checkCandidates() rebuilds it.
-        foreach (array_keys((array) ($this->cache['plugins'] ?? [])) as $plugin_file) {
-            if (file_exists($this->muPluginDir . '/' . $plugin_file)) {
-                continue;
-            }
+        $pending = $this->freshOption('bedrock_autoloader_new_plugins');
+        $pending = is_array($pending) ? $pending : [];
+        $activate = array_values(array_intersect(array_keys($pending), $this->loadedPluginEntryPoints));
 
-            $this->updateCache();
-            break;
+        if ($activate === []) {
+            return;
+        }
+
+        update_site_option('bedrock_autoloader_new_plugins', array_diff_key($pending, array_flip($activate)));
+
+        foreach ($activate as $plugin_file) {
+            do_action('activate_' . $plugin_file);
         }
     }
 
@@ -393,65 +515,14 @@ class Autoloader
     }
 
     /**
-     * Look for PHP files in the mu-plugin subdirectories that are neither a
-     * cached plugin nor a known file without a plugin header, and read only
-     * those. If any of them is a plugin, rebuild the cache; otherwise
-     * remember them.
+     * Whether a file's current size is remembered in the given part of the cache.
      *
-     * Known sizes are added to, not replaced, so servers sharing one database
-     * but holding different files (e.g. old and new pods during a rolling
-     * deploy) settle after one write each instead of rewriting the cache in turn.
-     *
-     * A cache written by a version that doesn't record known files is rebuilt
-     * once; plugins that were already cached are not treated as new.
-     */
-    private function checkCandidates()
-    {
-        if (isset($this->count)) {
-            // The cache was already rebuilt during this request.
-            return;
-        }
-
-        if (! is_array($this->cache['plugins'] ?? null) || ! is_array($this->cache['ignored'] ?? null)) {
-            $this->updateCache();
-
-            return;
-        }
-
-        $files = array_values(array_diff($this->findCandidates(), array_keys($this->cache['plugins'])));
-        $stats = array_combine($files, array_map($this->fileStat(...), $files));
-        $unknown = array_keys(array_filter(
-            $stats,
-            fn ($stat, $file) => ! $this->isKnownSize($file, $stat),
-            ARRAY_FILTER_USE_BOTH,
-        ));
-
-        if ($unknown === []) {
-            return;
-        }
-
-        if ($this->discoverPlugins($unknown) !== []) {
-            $this->updateCache();
-
-            return;
-        }
-
-        $ignored = $this->rememberIgnored($this->cache['ignored'], $stats, $unknown);
-
-        if ($ignored !== $this->cache['ignored']) {
-            $this->cache['ignored'] = $this->forgetOld($ignored, $stats);
-            update_site_option('bedrock_autoloader', $this->cache);
-        }
-    }
-
-    /**
-     * Whether a file is known to have no plugin header at its current size.
-     *
+     * @param  'sizes'|'ignored'  $key
      * @param  array|null  $stat  The file's current stat, see fileStat()
      */
-    private function isKnownSize(string $file, ?array $stat): bool
+    private function isKnownSize(string $key, string $file, ?array $stat): bool
     {
-        $sizes = $this->cache['ignored'][$file] ?? null;
+        $sizes = $this->cache[$key][$file] ?? null;
 
         return $stat !== null && is_array($sizes) && isset($sizes[$stat['size']]);
     }

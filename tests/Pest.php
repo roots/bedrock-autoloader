@@ -69,7 +69,7 @@ function plugin(string $name, string $version = '1.0.0'): string
  * init (where activation hooks fire).
  *
  * @param (callable(): void)|null $beforeBoot Register filters before booting
- * @return array{loaded: array<int, string>, activated: array<int, string>, headerReads: int, writes: array<int, string>}
+ * @return array{loaded: array<int, string>, activated: array<int, string>, headerReads: int, optionReads: array<int, string>, writes: array<int, string>}
  */
 function request(string $dir, ?callable $beforeBoot = null): array
 {
@@ -100,8 +100,56 @@ function request(string $dir, ?callable $beforeBoot = null): array
             )),
         )),
         'headerReads' => WordPress::$headerReads,
+        'optionReads' => WordPress::$optionReads,
         'writes' => WordPress::$writes,
     ];
+}
+
+/**
+ * Move the times stored in the cache back, as if that much time had passed.
+ */
+function passTime(int $seconds): void
+{
+    $cache = &WordPress::$options['bedrock_autoloader'];
+    $cache['seen'] = array_map(static fn (int $time): int => $time - $seconds, $cache['seen']);
+    foreach (['sizes', 'ignored'] as $key) {
+        $cache[$key] = array_map(static fn (array $sizes): array => array_map(
+            static fn (int $time): int => $time - $seconds,
+            $sizes,
+        ), $cache[$key]);
+    }
+}
+
+/**
+ * Run a request on another server in the middle of this one: it shares the
+ * database, but not this request's hooks or cached options.
+ */
+function onAnotherServer(callable $request): mixed
+{
+    $state = [
+        WordPress::$hooks,
+        WordPress::$objectCache,
+        WordPress::$actions,
+        WordPress::$writes,
+        WordPress::$headerReads,
+        WordPress::$optionReads,
+        WordPress::$onHeaderRead,
+    ];
+    WordPress::$onHeaderRead = null;
+
+    try {
+        return $request();
+    } finally {
+        [
+            WordPress::$hooks,
+            WordPress::$objectCache,
+            WordPress::$actions,
+            WordPress::$writes,
+            WordPress::$headerReads,
+            WordPress::$optionReads,
+            WordPress::$onHeaderRead,
+        ] = $state;
+    }
 }
 
 uses()->beforeEach(function (): void {
