@@ -19,7 +19,7 @@ final class TestDirs
             );
 
             foreach ($files as $file) {
-                $file->isDir() ? rmdir($file->getPathname()) : unlink($file->getPathname());
+                $file->isDir() && ! $file->isLink() ? rmdir($file->getPathname()) : unlink($file->getPathname());
             }
 
             rmdir($dir);

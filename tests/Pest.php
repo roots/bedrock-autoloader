@@ -28,13 +28,19 @@ function muPlugins(array $files = []): string
     return $dir;
 }
 
-function writeFile(string $dir, string $path, string $contents): void
+/**
+ * Write a file dated $age seconds ago. The default is old enough for the
+ * autoloader to treat it as settled rather than possibly still being written.
+ */
+function writeFile(string $dir, string $path, string $contents, int $age = 3600): void
 {
     if (! is_dir(dirname("{$dir}/{$path}"))) {
         mkdir(dirname("{$dir}/{$path}"), 0o777, true);
     }
 
     file_put_contents("{$dir}/{$path}", $contents);
+    touch("{$dir}/{$path}", time() - $age);
+    clearstatcache();
 }
 
 function removePath(string $path): void
