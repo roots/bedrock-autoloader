@@ -14,8 +14,11 @@ declare(strict_types=1);
 // @mago-expect lint:too-many-properties
 final class WordPress
 {
-    /** @var array<string, mixed> */
+    /** @var array<string, mixed> Options as stored in the database */
     public static array $options = [];
+
+    /** @var array<string, mixed> The object cache for the current request, keyed by "group|key" */
+    public static array $objectCache = [];
 
     /** @var array<string, array<int, array<string, array{0: callable, 1: int}>>> */
     public static array $hooks = [];
@@ -28,6 +31,9 @@ final class WordPress
 
     /** @var int Plugin headers read during the current request */
     public static int $headerReads = 0;
+
+    /** @var array<int, string> Options read from the database during the current request, in order */
+    public static array $optionReads = [];
 
     /** @var (callable(string): void)|null Called with the path of each file after its plugin header is read */
     public static $onHeaderRead = null;
@@ -65,9 +71,11 @@ final class WordPress
     public static function newRequest(): void
     {
         self::$hooks = [];
+        self::$objectCache = [];
         self::$actions = [];
         self::$writes = [];
         self::$headerReads = 0;
+        self::$optionReads = [];
     }
 
     /**
@@ -105,22 +113,65 @@ final class WordPress
     }
 }
 
+/**
+ * Like WordPress, an option is read from the database once per request and
+ * then served from the object cache, using the same groups and keys, until
+ * wp_cache_delete() drops it. Missing options are cached as "notoptions".
+ */
 function get_site_option(string $option, mixed $default = false): mixed
 {
-    return WordPress::$options[$option] ?? $default;
+    $cache = &WordPress::$objectCache;
+    [$key, $notOptions] = WordPress::$multisite
+        ? ["site-options|1:{$option}", 'site-options|1:notoptions']
+        : ["options|{$option}", 'options|notoptions'];
+
+    if (isset($cache['site-options|1:notoptions'][$option]) || isset($cache[$notOptions][$option])) {
+        return $default;
+    }
+
+    if (array_key_exists($key, $cache)) {
+        return $cache[$key];
+    }
+
+    WordPress::$optionReads[] = $option;
+
+    if (! array_key_exists($option, WordPress::$options)) {
+        $cache[$notOptions][$option] = true;
+
+        return $default;
+    }
+
+    return $cache[$key] = WordPress::$options[$option];
 }
 
 function update_site_option(string $option, mixed $value): bool
 {
-    // Like WordPress, an unchanged value isn't written.
-    if (array_key_exists($option, WordPress::$options) && WordPress::$options[$option] === $value) {
+    // Like WordPress, a value equal to the cached one isn't written.
+    if (get_site_option($option, null) === $value) {
         return false;
     }
 
     WordPress::$options[$option] = $value;
     WordPress::$writes[] = $option;
+    WordPress::$objectCache[WordPress::$multisite ? "site-options|1:{$option}" : "options|{$option}"] = $value;
+    unset(
+        WordPress::$objectCache['site-options|1:notoptions'][$option],
+        WordPress::$objectCache['options|notoptions'][$option],
+    );
 
     return true;
+}
+
+function wp_cache_delete(string $key, string $group = ''): bool
+{
+    unset(WordPress::$objectCache["{$group}|{$key}"]);
+
+    return true;
+}
+
+function get_current_network_id(): int
+{
+    return 1;
 }
 
 function add_filter(string $hook, callable $callback, int $priority = 10, int $acceptedArgs = 1): bool

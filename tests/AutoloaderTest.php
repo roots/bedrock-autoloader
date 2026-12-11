@@ -81,6 +81,17 @@ describe('boot', function () {
 });
 
 describe('cache', function () {
+    it('does not go back to the database for a file that keeps changing', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'a/debug.log.php' => "<?php\n"]);
+        request($dir);
+        writeFile($dir, 'a/debug.log.php', "<?php\n// more\n", age: 0);
+
+        $result = request($dir);
+
+        expect($result['headerReads'])->toBe(1);
+        expect($result['optionReads'])->toBe(['bedrock_autoloader', 'bedrock_autoloader_new_plugins']);
+    });
+
     it('stores plugin data and the number of plugin directories', function () {
         $dir = muPlugins([
             'a-plugin/a-plugin.php' => plugin('A', '1.2.3'),
@@ -118,13 +129,17 @@ describe('cache', function () {
         expect(WordPress::$options['bedrock_autoloader']['count'])->toBe(2);
     });
 
-    it('drops a removed plugin directory', function () {
+    it('stops loading a removed plugin directory at once and drops it after a day', function () {
         $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
         request($dir);
 
         removePath("{$dir}/b");
-
         expect(request($dir)['loaded'])->toBe(['a/a.php']);
+
+        passTime(86_400);
+        request($dir);
+
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['plugins']))->toBe(['a/a.php']);
         expect(WordPress::$options['bedrock_autoloader']['count'])->toBe(1);
     });
 
@@ -203,6 +218,40 @@ describe('change detection', function () {
         exec('ln -sfn ' . escapeshellarg("{$releases}/two") . ' ' . escapeshellarg($dir));
 
         expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/b.php']);
+    });
+
+    it('stops loading a file whose plugin header is removed', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir);
+
+        // The plugin moves its header to a new main file and keeps the old one as a helper
+        writeFile($dir, 'b/b.php', "<?php\n");
+        writeFile($dir, 'b/main.php', plugin('B'));
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/main.php']);
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/main.php']);
+    });
+
+    it('loads plugins in order when one is added that sorts first', function () {
+        $dir = muPlugins(['b/b.php' => plugin('B')]);
+        request($dir);
+
+        writeFile($dir, 'a/a.php', plugin('A'));
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/b.php']);
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/b.php']);
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['seen']))->toBe(['a/a.php', 'b/b.php']);
+    });
+
+    it('updates the plugin data when a plugin file changes', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        writeFile($dir, 'a/a.php', plugin('A', '10.0.0'));
+        $result = request($dir);
+
+        expect(WordPress::$options['bedrock_autoloader']['plugins']['a/a.php']['Version'])->toBe('10.0.0');
+        expect($result['activated'])->toBe([]);
     });
 
     it('picks up a plugin added while the cache is rebuilt', function () {
@@ -373,13 +422,192 @@ describe('servers sharing a database', function () {
     });
 });
 
+describe('servers writing at the same time', function () {
+    it('keeps the plugins of another server that wrote the first cache meanwhile', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        $other = muPlugins(['b/b.php' => plugin('B')]);
+        $otherResult = null;
+
+        WordPress::$onHeaderRead = function () use ($other, &$otherResult): void {
+            WordPress::$onHeaderRead = null;
+            $otherResult = onAnotherServer(static fn (): array => request($other));
+        };
+        $result = request($dir);
+
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['plugins']))->toBe(['a/a.php', 'b/b.php']);
+        expect($result['activated'])->toBe(['a/a.php']);
+        expect($otherResult['activated'])->toBe(['b/b.php']);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('fires once when two servers find a new plugin at the same time', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        $other = muPlugins(['a/a.php' => plugin('A'), 'n/n.php' => plugin('N')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+        $otherResult = null;
+
+        WordPress::$onHeaderRead = function () use ($other, &$otherResult): void {
+            WordPress::$onHeaderRead = null;
+            $otherResult = onAnotherServer(static fn (): array => request($other));
+        };
+        $result = request($dir);
+
+        expect($otherResult['activated'])->toBe(['n/n.php']);
+        expect($result['activated'])->toBe([]);
+    });
+
+    it('does not fire again for a plugin an earlier version drops from the cache meanwhile', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'n/n.php' => plugin('N')]);
+        request($dir);
+        writeFile($dir, 'a/helpers.php', "<?php\n");
+
+        WordPress::$onHeaderRead = function (): void {
+            WordPress::$onHeaderRead = null;
+            // A server running an earlier version, without the plugin, rebuilds the cache
+            WordPress::$options['bedrock_autoloader'] = [
+                'plugins' => ['a/a.php' => ['Name' => 'A']],
+                'count' => 1,
+            ];
+        };
+        $result = request($dir);
+
+        expect($result['activated'])->toBe([]);
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['plugins']))->toBe(['a/a.php', 'n/n.php']);
+    });
+});
+
+describe('servers with different plugins', function () {
+    it('loads only the plugins each server has when a deploy adds one', function () {
+        $old = muPlugins(['a/a.php' => plugin('A')]);
+        request($old);
+        $new = muPlugins(['a/a.php' => plugin('A'), 'n/n.php' => plugin('N')]);
+
+        $first = [request($new), request($old)];
+        $later = [request($new), request($old), request($new), request($old)];
+
+        expect(array_column($later, 'loaded'))->toBe([
+            ['a/a.php', 'n/n.php'],
+            ['a/a.php'],
+            ['a/a.php', 'n/n.php'],
+            ['a/a.php'],
+        ]);
+        expect(array_merge(...array_column([...$first, ...$later], 'activated')))->toBe(['n/n.php']);
+        expect(array_merge(...array_column($later, 'writes')))->toBe([]);
+        expect(array_sum(array_column($later, 'headerReads')))->toBe(0);
+    });
+
+    it('keeps loading a plugin on the servers that still have it while a deploy removes it', function () {
+        $old = muPlugins(['a/a.php' => plugin('A'), 'r/r.php' => plugin('R')]);
+        request($old);
+        $new = muPlugins(['a/a.php' => plugin('A')]);
+
+        request($new);
+        $later = [request($old), request($new), request($old), request($new)];
+
+        expect(array_column($later, 'loaded'))->toBe([
+            ['a/a.php', 'r/r.php'],
+            ['a/a.php'],
+            ['a/a.php', 'r/r.php'],
+            ['a/a.php'],
+        ]);
+        expect(array_merge(...array_column($later, 'activated')))->toBe([]);
+        expect(array_merge(...array_column($later, 'writes')))->toBe([]);
+    });
+
+    it('fires once for a plugin directory a deploy renames', function () {
+        $old = muPlugins(['a/a.php' => plugin('A')]);
+        request($old);
+        $new = muPlugins(['renamed/a.php' => plugin('A')]);
+
+        $results = [request($new), request($old), request($new), request($old)];
+
+        expect(array_column($results, 'loaded'))->toBe([
+            ['renamed/a.php'],
+            ['a/a.php'],
+            ['renamed/a.php'],
+            ['a/a.php'],
+        ]);
+        expect(array_merge(...array_column($results, 'activated')))->toBe(['renamed/a.php']);
+    });
+
+    it('loads a file as a plugin only on the servers where it has a header', function () {
+        $old = muPlugins(['a/a.php' => plugin('A'), 'a/helpers.php' => "<?php\n"]);
+        $new = muPlugins(['a/a.php' => plugin('A'), 'a/helpers.php' => plugin('A helpers')]);
+        request($old);
+        request($new);
+
+        expect(request($old)['loaded'])->toBe(['a/a.php']);
+        expect(request($new)['loaded'])->toBe(['a/a.php', 'a/helpers.php']);
+    });
+
+    it('keeps a plugin another server added while this one was writing', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $old = muPlugins(['a/a.php' => plugin('A')]);
+        $new = muPlugins(['a/a.php' => plugin('A'), 'n/n.php' => plugin('N')]);
+        request($old);
+        writeFile($old, 'a/helpers.php', "<?php\n");
+
+        // The new server adds a plugin after the old one read the cache, before it writes
+        $added = null;
+        WordPress::$onHeaderRead = function () use ($new, &$added): void {
+            $added = onAnotherServer(static fn (): array => request($new));
+        };
+        request($old);
+        $later = request($new);
+
+        expect($added['activated'])->toBe(['n/n.php']);
+        expect($later['activated'])->toBe([]);
+        expect($later['headerReads'])->toBe(0);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('reports the plugins it has about twice a day', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        passTime(43_200);
+
+        expect(request($dir)['writes'])->toBe(['bedrock_autoloader']);
+        expect(request($dir)['optionReads'])->toBe(['bedrock_autoloader', 'bedrock_autoloader_new_plugins']);
+    });
+});
+
 describe('earlier versions', function () {
+    it('reads the header of a plugin file whose plugin data is missing from the cache', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir);
+        unset(WordPress::$options['bedrock_autoloader']['plugins']['b/b.php']);
+
+        $result = request($dir);
+
+        expect($result['loaded'])->toBe(['a/a.php', 'b/b.php']);
+        expect(WordPress::$options['bedrock_autoloader']['plugins']['b/b.php']['Name'])->toBe('B');
+    });
+
+    it('repairs malformed remembered sizes', function (string $key, mixed $value) {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B'), 'c/c.php' => "<?php\n"]);
+        request($dir);
+        WordPress::$options['bedrock_autoloader'][$key]['b/b.php'] = $value;
+        WordPress::$options['bedrock_autoloader'][$key]['c/c.php'] = $value;
+        // Both files change, so their sizes are dropped from the other part of the cache
+        writeFile($dir, 'b/b.php', "<?php\n// no longer a plugin\n");
+        writeFile($dir, 'c/c.php', plugin('C'));
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php', 'c/c.php']);
+        expect(request($dir)['writes'])->toBe([]);
+    })->with([
+        'sizes as a string' => ['sizes', 'abc'],
+        'sizes as a number' => ['sizes', 5],
+        'ignored as a string' => ['ignored', 'abc'],
+        'ignored as true' => ['ignored', true],
+    ]);
+
     it('rebuilds a cache from an earlier version once, without activations', function () {
         $dir = muPlugins(['a/a.php' => plugin('A')]);
         request($dir);
 
-        // As written by a version that doesn't remember files without a plugin header
-        unset(WordPress::$options['bedrock_autoloader']['ignored']);
+        // As written by v2.0.0-beta.1, which only stores plugins and count
+        unset(WordPress::$options['bedrock_autoloader']['ignored'], WordPress::$options['bedrock_autoloader']['seen']);
 
         $first = request($dir);
         $second = request($dir);
@@ -388,6 +616,23 @@ describe('earlier versions', function () {
         expect($first['activated'])->toBe([]);
         expect(WordPress::$options['bedrock_autoloader'])->toHaveKey('ignored');
         expect($second['headerReads'])->toBe(0);
+    });
+
+    it('drops a plugin from an earlier version\'s cache a day after no server has it', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        WordPress::$options['bedrock_autoloader'] = [
+            'plugins' => [
+                'a/a.php' => ['Name' => 'A', 'Version' => '1.0.0'],
+                'gone/gone.php' => ['Name' => 'Gone', 'Version' => '1.0.0'],
+            ],
+            'count' => 2,
+        ];
+        request($dir);
+
+        passTime(86_400);
+        request($dir);
+
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['plugins']))->toBe(['a/a.php']);
     });
 
     it('keeps the cache readable by earlier versions', function () {
@@ -413,6 +658,28 @@ describe('earlier versions', function () {
 });
 
 describe('bedrock_autoloader_load_plugins filter', function () {
+    it('gets only the plugins this server has', function () {
+        $old = muPlugins(['a/a.php' => plugin('A')]);
+        $new = muPlugins(['a/a.php' => plugin('A'), 'n/n.php' => plugin('N')]);
+        request($new);
+        $received = null;
+
+        request($old, function () use (&$received) {
+            add_filter(
+                'bedrock_autoloader_load_plugins',
+                function (array $plugins, array $data) use (&$received) {
+                    $received = [$plugins, array_keys($data)];
+
+                    return $plugins;
+                },
+                10,
+                2,
+            );
+        });
+
+        expect($received)->toBe([['a/a.php'], ['a/a.php']]);
+    });
+
     it('receives the entry points and their plugin data', function () {
         $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
         $received = null;
@@ -502,6 +769,18 @@ describe('bedrock_autoloader_load_plugins filter', function () {
 });
 
 describe('activation hooks', function () {
+    it('fires for a plugin added in the last minute', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'), age: 0);
+
+        $result = request($dir);
+
+        expect($result['loaded'])->toBe(['a/a.php', 'n/n.php']);
+        expect($result['activated'])->toBe(['n/n.php']);
+        expect(request($dir)['activated'])->toBe([]);
+    });
+
     it('fires once for every plugin on the first request', function () {
         $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
 
@@ -537,18 +816,6 @@ describe('activation hooks', function () {
         expect(request($dir, $withoutA)['activated'])->toBe(['b/b.php']);
         expect(request($dir, $withoutA)['activated'])->toBe([]);
         expect(request($dir)['activated'])->toBe(['a/a.php']);
-    });
-
-    it('is forgotten for a plugin removed before it was loaded', function () {
-        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
-        request($dir, function () {
-            add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['b/b.php']);
-        });
-
-        removePath("{$dir}/a");
-        request($dir);
-
-        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
     });
 
     it('stay pending for a plugin left out by the filter while the cache is rebuilt', function () {
@@ -608,6 +875,79 @@ describe('activation hooks', function () {
     });
 });
 
+describe('activation hooks as plugins come and go', function () {
+    it('is forgotten when a plugin removed before it was loaded is dropped', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['b/b.php']);
+        });
+
+        removePath("{$dir}/a");
+        request($dir);
+        passTime(86_400);
+        request($dir);
+
+        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
+    });
+
+    it('fires again for a plugin that comes back after a day', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir);
+
+        removePath("{$dir}/b");
+        request($dir);
+        passTime(86_400);
+        request($dir);
+        writeFile($dir, 'b/b.php', plugin('B'));
+
+        expect(request($dir)['activated'])->toBe(['b/b.php']);
+    });
+
+    it('does not fire again for a plugin that comes back within a day', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir);
+
+        removePath("{$dir}/b");
+        request($dir);
+        writeFile($dir, 'b/b.php', plugin('B'));
+
+        expect(request($dir)['activated'])->toBe([]);
+    });
+
+    it('is claimed before it fires, so no other server fires it too', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        $other = null;
+
+        $result = request($dir, function () use ($dir, &$other) {
+            add_action('activate_a/a.php', function () use ($dir, &$other): void {
+                $other = onAnotherServer(static fn (): array => request($dir));
+            });
+        });
+
+        expect($result['activated'])->toBe(['a/a.php']);
+        expect($other['activated'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('does not fire when another server has already fired it', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+
+        $result = request($dir, function () {
+            // Another server claims the activation after this request read the pending list
+            add_action(
+                'init',
+                function (): void {
+                    WordPress::$options['bedrock_autoloader_new_plugins'] = [];
+                },
+                -1,
+            );
+        });
+
+        expect($result['activated'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+});
+
 describe('admin plugin list', function () {
     it('lists autoloaded plugins with an asterisk next to the mu-plugins', function () {
         $dir = muPlugins([
@@ -649,6 +989,29 @@ describe('admin plugin list', function () {
         'drop-ins' => ['plugins', 'dropins', true],
         'user who cannot activate plugins' => ['plugins', 'mustuse', false],
     ]);
+
+    it('stops loading a file whose header is removed without changing its size, once the list is shown', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir);
+        writeFile($dir, 'b/b.php', str_pad("<?php\n", strlen(plugin('B'))));
+        WordPress::newRequest();
+
+        showMustUsePlugins($dir);
+
+        expect(array_column($GLOBALS['plugins']['mustuse'], 'Name'))->toBe(['A *']);
+        expect(request($dir)['loaded'])->toBe(['a/a.php']);
+    });
+
+    it('does not write the cache when the list shows nothing new', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        passTime(3600);
+        WordPress::newRequest();
+
+        showMustUsePlugins($dir);
+
+        expect(WordPress::$writes)->toBe([]);
+    });
 
     it('is only hooked in the admin', function () {
         $dir = muPlugins(['a/a.php' => plugin('A')]);
