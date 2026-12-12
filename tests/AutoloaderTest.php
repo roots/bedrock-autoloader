@@ -532,6 +532,202 @@ describe('servers writing at the same time', function () {
     });
 });
 
+describe('servers writing the same cache at once', function () {
+    it('fires an activation on only one of two servers claiming it at once', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        });
+        $other = null;
+
+        // The other server claims it after this one read the pending list, just before it writes
+        $result = request($dir, function () use ($dir, &$other) {
+            add_action(
+                'init',
+                function () use ($dir, &$other): void {
+                    WordPress::$beforeDatabaseWrite = function () use ($dir, &$other): void {
+                        WordPress::$beforeDatabaseWrite = null;
+                        $other = onAnotherServer(static fn (): array => request($dir));
+                    };
+                },
+                -1,
+            );
+        });
+
+        expect($other['activated'])->toBe(['a/a.php']);
+        expect($result['activated'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('keeps what another server writes between this one reading and writing', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        $other = muPlugins(['a/a.php' => plugin('A'), 'n/n.php' => plugin('N')]);
+        request($dir);
+        writeFile($dir, 'a/helpers.php', "<?php\n");
+        $otherResult = null;
+
+        WordPress::$onDatabaseRead = function () use ($other, &$otherResult): void {
+            WordPress::$onDatabaseRead = null;
+            $otherResult = onAnotherServer(static fn (): array => request($other));
+        };
+        $result = request($dir);
+
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['plugins']))->toBe(['a/a.php', 'n/n.php']);
+        expect(WordPress::$options['bedrock_autoloader']['ignored'])->toHaveKey('a/helpers.php');
+        expect($otherResult['activated'])->toBe(['n/n.php']);
+        expect($result['activated'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+});
+
+describe('servers writing the same cache at once, retrying', function () {
+    it('fires an activation despite another server writing something else meanwhile', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        });
+
+        $result = request($dir, function () {
+            add_action(
+                'init',
+                function (): void {
+                    WordPress::$onDatabaseRead = function (): void {
+                        WordPress::$onDatabaseRead = null;
+                        WordPress::$options['bedrock_autoloader']['seen']['x/x.php'] = time();
+                    };
+                },
+                -1,
+            );
+        });
+
+        expect($result['activated'])->toBe(['a/a.php']);
+        expect(WordPress::$options['bedrock_autoloader']['seen'])->toHaveKey('x/x.php');
+    });
+
+    it('keeps a new plugin pending when another server writes first', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+
+        $result = request($dir, function () {
+            WordPress::$beforeDatabaseWrite = function (): void {
+                WordPress::$beforeDatabaseWrite = null;
+                WordPress::$options['bedrock_autoloader']['seen']['x/x.php'] = time();
+            };
+        });
+
+        expect($result['activated'])->toBe(['n/n.php']);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('fires an activation when its write updates duplicate rows', function () {
+        WordPress::$multisite = true;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        });
+        $GLOBALS['wpdb']->rows = 2;
+
+        expect(request($dir)['activated'])->toBe(['a/a.php']);
+    });
+
+    it('neither retries nor fires an activation when the database refuses the write', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        });
+        $GLOBALS['wpdb']->refuseUpdates = true;
+        $GLOBALS['wpdb']->updates = 0;
+
+        $result = request($dir);
+
+        expect($result['activated'])->toBe([]);
+        expect($GLOBALS['wpdb']->updates)->toBe(1);
+    });
+
+    it('does not retry a save the database refuses', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+        $GLOBALS['wpdb']->refuseUpdates = true;
+        $GLOBALS['wpdb']->updates = 0;
+
+        request($dir);
+
+        expect($GLOBALS['wpdb']->updates)->toBe(1);
+    });
+
+    it('gives up writing after a few tries and writes on a later request', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'a/helpers.php', "<?php\n");
+
+        // Another server writes every time this one reads
+        WordPress::$onDatabaseRead = function (string $option): void {
+            if ($option === 'bedrock_autoloader') {
+                WordPress::$options['bedrock_autoloader']['seen']['x/x.php'] = time() + random_int(1, 1_000_000);
+            }
+        };
+        $result = request($dir);
+        WordPress::$onDatabaseRead = null;
+
+        expect($result['writes'])->toBe([]);
+        expect(array_count_values($result['optionReads'])['bedrock_autoloader'])->toBe(3);
+        expect(request($dir)['writes'])->toBe(['bedrock_autoloader']);
+        expect(WordPress::$options['bedrock_autoloader']['ignored'])->toHaveKey('a/helpers.php');
+    });
+});
+
+describe('servers sharing a persistent object cache', function () {
+    it('drops the cached copy it wrote over from a persistent object cache', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        WordPress::$persistentObjectCache = true;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+
+        $added = request($dir);
+        $later = request($dir);
+
+        expect($added['activated'])->toBe(['n/n.php']);
+        expect($later['loaded'])->toBe(['a/a.php', 'n/n.php']);
+        expect($later['headerReads'])->toBe(0);
+        expect($later['writes'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('heals a stale copy in a persistent object cache', function (bool $multisite, Closure $putBack) {
+        WordPress::$multisite = $multisite;
+        WordPress::$persistentObjectCache = true;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        $stale = WordPress::$options['bedrock_autoloader'];
+        writeFile($dir, 'n/n.php', plugin('N'));
+        request($dir);
+
+        // A core write of another option can put back a copy read before this one was written
+        $putBack($stale);
+
+        request($dir);
+        $later = request($dir);
+
+        expect($later['headerReads'])->toBe(0);
+        expect($later['writes'])->toBe([]);
+    })->with([
+        'single site' => [
+            false,
+            static function (array $stale): void {
+                WordPress::$objectCache['options|alloptions']['bedrock_autoloader'] = $stale;
+            },
+        ],
+        'multisite' => [
+            true,
+            static function (array $stale): void {
+                WordPress::$objectCache['site-options|1:bedrock_autoloader'] = $stale;
+            },
+        ],
+    ]);
+});
+
 describe('servers with different plugins', function () {
     it('loads only the plugins each server has when a deploy adds one', function () {
         $old = muPlugins(['a/a.php' => plugin('A')]);
@@ -755,24 +951,32 @@ describe('servers running the previous version', function () {
         expect(request($dir)['activated'])->toBe([]);
     });
 
-    it('does not fire an activation one of them has already fired', function () {
+    it('fires a pending activation even when their option has not caught up with the cache', function () {
         $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
         request($dir, function () {
             add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['a/a.php']);
         });
+        // Another server has written the cache, but not their option yet
         WordPress::$options['bedrock_autoloader_new_plugins'] = [];
 
-        expect(request($dir)['activated'])->toBe([]);
+        expect(request($dir)['activated'])->toBe(['b/b.php']);
     });
 
-    it('does not fire an activation one of them fires during this request', function (bool $multisite) {
+    it('reads their option again when one of them rewrites the cache twice in a request', function (bool $multisite) {
         WordPress::$multisite = $multisite;
-        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['a/a.php']);
+        });
+        unset(WordPress::$options['bedrock_autoloader']['new']);
+        writeFile($dir, 'a/helpers.php', "<?php\n");
 
+        // After this server moved the cache over, one of them fires the activation and rewrites the cache
         $result = request($dir, function () {
             add_action(
                 'init',
                 function (): void {
+                    unset(WordPress::$options['bedrock_autoloader']['new']);
                     WordPress::$options['bedrock_autoloader_new_plugins'] = [];
                 },
                 -1,
@@ -794,6 +998,34 @@ describe('servers running the previous version', function () {
 
         request($dir);
 
+        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+});
+
+describe('servers running the previous version at the same time', function () {
+    it('keeps their option in step when one of them writes the same value meanwhile', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+
+        // Another server writes the same pending activation to it just before this one does,
+        // so this one's write changes nothing in the database
+        $result = request($dir, function () {
+            WordPress::$beforeDatabaseWrite = function (string $option): void {
+                if ($option !== 'bedrock_autoloader_new_plugins') {
+                    return;
+                }
+
+                WordPress::$beforeDatabaseWrite = null;
+                WordPress::$options[$option] = array_intersect_key(
+                    WordPress::$options['bedrock_autoloader']['plugins'],
+                    ['n/n.php' => true],
+                );
+            };
+        });
+
+        expect($result['activated'])->toBe(['n/n.php']);
         expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
     })->with(['single site' => [false], 'multisite' => [true]]);
 });

@@ -41,9 +41,18 @@ final class WordPress
     /** @var (callable(string): void)|null Called with the path of each file after its plugin header is read */
     public static $onHeaderRead = null;
 
+    /** @var (callable(string): void)|null Called with the option's name after it's read straight from the database */
+    public static $onDatabaseRead = null;
+
+    /** @var (callable(string): void)|null Called with the option's name before it's updated straight in the database */
+    public static $beforeDatabaseWrite = null;
+
     public static bool $admin = false;
 
     public static bool $multisite = false;
+
+    /** Whether the object cache persists across requests and servers, like Redis */
+    public static bool $persistentObjectCache = false;
 
     /** The current admin screen's base, or null where there's no current screen */
     public static ?string $screen = 'plugins';
@@ -60,12 +69,16 @@ final class WordPress
     {
         self::$options = [];
         self::$autoload = [];
+        $GLOBALS['wpdb'] = new FakeWpdb();
         self::$admin = false;
         self::$multisite = false;
+        self::$persistentObjectCache = false;
         self::$screen = 'plugins';
         self::$canActivatePlugins = true;
         self::$muPluginDir = '';
         self::$onHeaderRead = null;
+        self::$onDatabaseRead = null;
+        self::$beforeDatabaseWrite = null;
         self::newRequest();
         unset($GLOBALS['plugins']);
     }
@@ -73,10 +86,32 @@ final class WordPress
     /**
      * Start a new request: hooks and counters reset, options persist.
      */
+    /**
+     * Like the database update in update_option(): no rows change when the
+     * stored value is already the same, and then core leaves its cached copy alone.
+     */
+    public static function changeStored(string $option, mixed $value): bool
+    {
+        if (self::$beforeDatabaseWrite !== null) {
+            (self::$beforeDatabaseWrite)($option);
+        }
+
+        if (
+            array_key_exists($option, self::$options)
+            && maybe_serialize(self::$options[$option]) === maybe_serialize($value)
+        ) {
+            return false;
+        }
+
+        self::$options[$option] = $value;
+
+        return true;
+    }
+
     public static function newRequest(): void
     {
         self::$hooks = [];
-        self::$objectCache = [];
+        self::$objectCache = self::$persistentObjectCache ? self::$objectCache : [];
         self::$actions = [];
         self::$writes = [];
         self::$headerReads = 0;
@@ -172,11 +207,10 @@ function get_option(string $option, mixed $default = false): mixed
  */
 function update_option(string $option, mixed $value, ?bool $autoload = null): bool
 {
-    if (get_option($option, null) === $value) {
+    if (get_option($option, null) === $value || ! WordPress::changeStored($option, $value)) {
         return false;
     }
 
-    WordPress::$options[$option] = $value;
     WordPress::$autoload[$option] = $autoload ?? WordPress::$autoload[$option] ?? true;
     WordPress::$writes[] = $option;
 
@@ -250,11 +284,10 @@ function update_site_option(string $option, mixed $value): bool
         return update_option($option, $value, false);
     }
 
-    if (get_site_option($option, null) === $value) {
+    if (get_site_option($option, null) === $value || ! WordPress::changeStored($option, $value)) {
         return false;
     }
 
-    WordPress::$options[$option] = $value;
     WordPress::$writes[] = $option;
     WordPress::$objectCache["site-options|1:{$option}"] = $value;
     unset(WordPress::$objectCache['site-options|1:notoptions'][$option]);
@@ -333,4 +366,30 @@ function get_current_screen(): ?object
 function current_user_can(string $capability): bool
 {
     return $capability === 'activate_plugins' && WordPress::$canActivatePlugins;
+}
+
+function maybe_serialize(mixed $data): mixed
+{
+    return is_array($data) || is_object($data) ? serialize($data) : $data;
+}
+
+function maybe_unserialize(mixed $data): mixed
+{
+    if (! is_string($data) || ! preg_match('/^(a|O|s|i|d|b|N):/', $data)) {
+        return $data;
+    }
+
+    // Like WordPress, a value that doesn't unserialize comes back as false, quietly.
+    set_error_handler(static fn (): bool => true);
+
+    try {
+        return unserialize($data);
+    } finally {
+        restore_error_handler();
+    }
+}
+
+function wp_autoload_values_to_autoload(): array
+{
+    return ['yes', 'on', 'auto-on', 'auto'];
 }
