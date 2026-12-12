@@ -6,6 +6,7 @@ use Roots\Bedrock\Autoloader\Autoloader;
 
 require_once __DIR__ . '/Support/TestDirs.php';
 require_once __DIR__ . '/Support/WordPress.php';
+require_once __DIR__ . '/Support/FakeWpdb.php';
 
 define('ABSPATH', __DIR__ . '/fixtures/wp/');
 
@@ -134,12 +135,18 @@ function onAnotherServer(callable $request): mixed
         WordPress::$headerReads,
         WordPress::$optionReads,
         WordPress::$onHeaderRead,
+        WordPress::$onDatabaseRead,
+        WordPress::$beforeDatabaseWrite,
     ];
     WordPress::$onHeaderRead = null;
+    WordPress::$onDatabaseRead = null;
+    WordPress::$beforeDatabaseWrite = null;
 
     try {
         return $request();
     } finally {
+        // A persistent object cache is shared with the other server
+        $state[1] = WordPress::$persistentObjectCache ? WordPress::$objectCache : $state[1];
         [
             WordPress::$hooks,
             WordPress::$objectCache,
@@ -148,6 +155,8 @@ function onAnotherServer(callable $request): mixed
             WordPress::$headerReads,
             WordPress::$optionReads,
             WordPress::$onHeaderRead,
+            WordPress::$onDatabaseRead,
+            WordPress::$beforeDatabaseWrite,
         ] = $state;
     }
 }

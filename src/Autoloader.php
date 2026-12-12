@@ -20,6 +20,9 @@ class Autoloader
     /** @var int Seconds a plugin no server has reported is kept, so it isn't treated as new if it comes back */
     private const PLUGIN_RETAIN_SECONDS = 86_400;
 
+    /** @var int Times a write is tried again when another server wrote the cache meanwhile */
+    private const WRITE_ATTEMPTS = 3;
+
     /**
      * @var array Store Autoloader cache and site option
      *
@@ -95,7 +98,9 @@ class Autoloader
         // because discovery used to run on every request. Keep loading it.
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
 
-        $this->cache = $this->storedCache();
+        $this->cache = $this->normalize(
+            is_multisite() ? get_site_option('bedrock_autoloader') : get_option('bedrock_autoloader'),
+        );
         $this->scan();
 
         $filtered = apply_filters(
@@ -367,7 +372,9 @@ class Autoloader
      * Write the cache: what's stored now, merged with what this server has.
      *
      * The stored cache is read again first, since another server may have
-     * changed it during this request, so nothing it added is lost. Plugins
+     * changed it during this request, so nothing it added is lost; if
+     * another server writes it before this one does, it's read and merged
+     * again. Plugins
      * this server has are added and reported about twice a day; plugins no
      * server has reported for a day are dropped. Plugins new to every server
      * wait for their activation hooks.
@@ -377,28 +384,31 @@ class Autoloader
      */
     private function save(array $pluginSizes, array $ignoredSizes)
     {
-        $stored = $this->freshCache();
+        $attempts = 0;
 
-        // New to every server: neither stored now nor when this request started,
-        // so a plugin another server's write dropped meanwhile isn't new again
-        $new = array_diff_key($this->localPlugins, $stored['plugins'], $this->cache['plugins']);
+        do {
+            $stored = $this->freshCache();
 
-        [$plugins, $seen] = $this->report(array_merge($stored['plugins'], $this->localPlugins), $stored['seen']);
+            // New to every server: neither stored now nor when this request started,
+            // so a plugin another server's write dropped meanwhile isn't new again
+            $new = array_diff_key($this->localPlugins, $stored['plugins'], $this->cache['plugins']);
 
-        ksort($plugins);
-        ksort($seen);
+            [$plugins, $seen] = $this->report(array_merge($stored['plugins'], $this->localPlugins), $stored['seen']);
 
-        $pending = array_intersect(array_unique([...$stored['new'], ...array_keys($new)]), array_keys($plugins));
-        sort($pending);
+            ksort($plugins);
+            ksort($seen);
 
-        $this->cache = [
-            'plugins' => $plugins,
-            'seen' => $seen,
-            'sizes' => $this->rememberSizes($stored['sizes'], $pluginSizes, $ignoredSizes),
-            'ignored' => $this->rememberSizes($stored['ignored'], $ignoredSizes, $pluginSizes),
-            'new' => $pending,
-        ];
-        $this->store($this->cache);
+            $pending = array_intersect(array_unique([...$stored['new'], ...array_keys($new)]), array_keys($plugins));
+            sort($pending);
+
+            $this->cache = [
+                'plugins' => $plugins,
+                'seen' => $seen,
+                'sizes' => $this->rememberSizes($stored['sizes'], $pluginSizes, $ignoredSizes),
+                'ignored' => $this->rememberSizes($stored['ignored'], $ignoredSizes, $pluginSizes),
+                'new' => $pending,
+            ];
+        } while (! $this->store($this->cache, $stored['raw']) && ++$attempts < self::WRITE_ATTEMPTS);
     }
 
     /**
@@ -430,14 +440,13 @@ class Autoloader
     }
 
     /**
-     * Read the cache, filling in what's missing or malformed.
+     * Fill in what's missing or malformed in a stored cache.
      *
      * @return array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>|null}
      *               new is null in a cache from an earlier version
      */
-    private function storedCache(): array
+    private function normalize(mixed $cache): array
     {
-        $cache = is_multisite() ? get_site_option('bedrock_autoloader') : get_option('bedrock_autoloader');
         $cache = is_array($cache) ? $cache : [];
         $normalized = [];
 
@@ -462,54 +471,67 @@ class Autoloader
     }
 
     /**
-     * Read the cache as stored now, rather than as cached earlier in this request.
+     * Read the cache as stored in the database now, rather than as cached
+     * earlier in this request, along with its stored form (raw: null if
+     * there's none) to write it back against, see store().
      *
      * Earlier versions keep pending activations in an option of their own,
      * which is kept in step with the cache so servers running them during a
-     * rolling deploy or after a rollback neither lose pending activations
-     * nor fire them again. It's read here, along with the cache, and wins:
-     * a cache they wrote has no pending activations of its own, and one they
-     * fired is no longer in their option.
+     * rolling deploy or after a rollback don't lose them. A cache they wrote
+     * has none of its own, so they're read from their option instead. It's
+     * written after the cache, not along with it, so it isn't read otherwise:
+     * it may not have caught up with another server's write yet.
      *
-     * @return array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>}
+     * @return array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>, raw: string|null}
      */
     private function freshCache(): array
     {
-        $network = get_current_network_id();
-        [$group, $keys] = is_multisite()
-            ? [
-                'site-options',
-                ["{$network}:notoptions", "{$network}:bedrock_autoloader", "{$network}:bedrock_autoloader_new_plugins"],
-            ]
-            : ['options', ['alloptions', 'notoptions', 'bedrock_autoloader', 'bedrock_autoloader_new_plugins']];
+        global $wpdb;
 
-        foreach ($keys as $key) {
-            wp_cache_delete($key, $group);
-        }
+        $raw = is_multisite()
+            ? $wpdb->get_var($wpdb->prepare(
+                "SELECT meta_value FROM {$wpdb->sitemeta} WHERE meta_key = %s AND site_id = %d LIMIT 1",
+                'bedrock_autoloader',
+                get_current_network_id(),
+            ))
+            : $wpdb->get_var($wpdb->prepare(
+                "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
+                'bedrock_autoloader',
+            ));
+        $raw = is_string($raw) ? $raw : null;
 
-        $cache = $this->storedCache();
-        $legacy = get_site_option('bedrock_autoloader_new_plugins');
+        $cache = $this->normalize($raw === null ? null : maybe_unserialize($raw));
+        $cache['raw'] = $raw;
 
-        if (! is_array($legacy)) {
-            $cache['new'] ??= [];
-
+        if ($cache['new'] !== null) {
             return $cache;
         }
 
-        $legacy = array_map(strval(...), array_keys($legacy));
-        $cache['new'] = array_values($cache['new'] === null ? $legacy : array_intersect($cache['new'], $legacy));
+        $network = get_current_network_id();
+        wp_cache_delete("{$network}:bedrock_autoloader_new_plugins", 'site-options');
+        wp_cache_delete('bedrock_autoloader_new_plugins', 'options');
+        $legacy = get_site_option('bedrock_autoloader_new_plugins');
+        $cache['new'] = is_array($legacy) ? array_map(strval(...), array_keys($legacy)) : [];
 
         return $cache;
     }
 
     /**
-     * Write the cache, along with what earlier versions read: the number of
-     * plugin directories, and pending activations in their own option.
+     * Write the cache, unless another server has written it since it was
+     * read, along with what earlier versions read: the number of plugin
+     * directories, and pending activations in their own option.
+     *
+     * The database row is only updated if it still holds what was read, so
+     * of two servers writing at once, one fails and reads it again.
      *
      * @param  array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>}  $cache
+     * @param  string|null  $raw  The stored form it was read from, see freshCache()
+     * @return bool Whether it was written, or already stored
      */
-    private function store(array $cache)
+    private function store(array $cache, ?string $raw): bool
     {
+        global $wpdb;
+
         $cache = [
             'plugins' => $cache['plugins'],
             'count' => count(array_unique(array_map(dirname(...), array_keys($cache['plugins'])))),
@@ -518,19 +540,49 @@ class Autoloader
             'ignored' => $cache['ignored'],
             'new' => $cache['new'],
         ];
+        $serialized = maybe_serialize($cache);
+        $network = get_current_network_id();
 
-        if (is_multisite()) {
-            update_site_option('bedrock_autoloader', $cache);
+        // Nothing stored yet, so nothing another server wrote can be lost
+        if ($raw === null) {
+            is_multisite()
+                ? update_site_option('bedrock_autoloader', $cache)
+                : update_option('bedrock_autoloader', $cache, true);
         }
 
-        if (! is_multisite()) {
-            update_option('bedrock_autoloader', $cache, true);
+        if ($raw !== null && $raw !== $serialized) {
+            $updated = is_multisite()
+                ? $wpdb->query($wpdb->prepare(
+                    "UPDATE {$wpdb->sitemeta} SET meta_value = %s WHERE meta_key = %s AND site_id = %d AND meta_value = %s",
+                    $serialized,
+                    'bedrock_autoloader',
+                    $network,
+                    $raw,
+                ))
+                : $wpdb->query($wpdb->prepare(
+                    "UPDATE {$wpdb->options} SET option_value = %s, autoload = %s WHERE option_name = %s AND option_value = %s",
+                    $serialized,
+                    function_exists('wp_autoload_values_to_autoload') ? 'on' : 'yes',
+                    'bedrock_autoloader',
+                    $raw,
+                ));
+
+            // Another server wrote the cache since it was read
+            if (! $updated) {
+                return false;
+            }
+
+            // Autoloaded on single site, so it's cached with the other autoloaded options
+            wp_cache_delete("{$network}:bedrock_autoloader", 'site-options');
+            wp_cache_delete('alloptions', 'options');
         }
 
         update_site_option('bedrock_autoloader_new_plugins', array_intersect_key(
             $cache['plugins'],
             array_flip($cache['new']),
         ));
+
+        return true;
     }
 
     /**
@@ -538,9 +590,9 @@ class Autoloader
      * loaded as usual. Plugins are removed by deletion, so there's no way
      * to deactivate or uninstall.
      *
-     * A pending activation is read again and written off the list before its
-     * hook runs, so other servers loading the plugin at about the same time
-     * are unlikely to run it too.
+     * A pending activation is written off the list before its hook runs, and
+     * only runs if that write wasn't beaten by another server's, so a hook
+     * runs once even if several servers load the plugin at the same time.
      */
     public function pluginHooks()
     {
@@ -552,18 +604,23 @@ class Autoloader
             return;
         }
 
-        $stored = $this->freshCache();
-        $activate = array_values(array_intersect($stored['new'], $this->loadedPluginEntryPoints));
+        for ($attempt = 0; $attempt < self::WRITE_ATTEMPTS; $attempt++) {
+            $stored = $this->freshCache();
+            $activate = array_values(array_intersect($stored['new'], $this->loadedPluginEntryPoints));
 
-        if ($activate === []) {
-            return;
-        }
+            if ($activate === []) {
+                return;
+            }
 
-        $stored['new'] = array_values(array_diff($stored['new'], $activate));
-        $this->store($stored);
+            $stored['new'] = array_values(array_diff($stored['new'], $activate));
 
-        foreach ($activate as $plugin_file) {
-            do_action('activate_' . $plugin_file);
+            if ($this->store($stored, $stored['raw'])) {
+                foreach ($activate as $plugin_file) {
+                    do_action('activate_' . $plugin_file);
+                }
+
+                return;
+            }
         }
     }
 
