@@ -89,7 +89,7 @@ describe('cache', function () {
         $result = request($dir);
 
         expect($result['headerReads'])->toBe(1);
-        expect($result['optionReads'])->toBe(['bedrock_autoloader', 'bedrock_autoloader_new_plugins']);
+        expect($result['optionReads'])->toBe(['alloptions']);
     });
 
     it('stores plugin data and the number of plugin directories', function () {
@@ -568,8 +568,179 @@ describe('servers with different plugins', function () {
         passTime(43_200);
 
         expect(request($dir)['writes'])->toBe(['bedrock_autoloader']);
-        expect(request($dir)['optionReads'])->toBe(['bedrock_autoloader', 'bedrock_autoloader_new_plugins']);
+        expect(request($dir)['optionReads'])->toBe(['alloptions']);
     });
+});
+
+describe('option storage', function () {
+    it('is autoloaded on single site, so a request makes no query of its own', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        $result = request($dir);
+
+        expect(WordPress::$autoload['bedrock_autoloader'])->toBeTrue();
+        expect($result['optionReads'])->toBe(['alloptions']);
+        expect($result['writes'])->toBe([]);
+    });
+
+    it('is read with one query on multisite', function () {
+        WordPress::$multisite = true;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+
+        $result = request($dir);
+
+        expect($result['optionReads'])->toBe(['bedrock_autoloader']);
+        expect($result['writes'])->toBe([]);
+    });
+
+    it('moves a cache from the previous version into the new format once', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir);
+        // The previous version kept pending activations in an option of their own
+        $cache = WordPress::$options['bedrock_autoloader'];
+        unset($cache['new']);
+        WordPress::$options['bedrock_autoloader'] = $cache;
+        WordPress::$autoload['bedrock_autoloader'] = false;
+        WordPress::$options['bedrock_autoloader_new_plugins'] = ['b/b.php' => ['Name' => 'B']];
+
+        $result = request($dir);
+
+        // Moved, then the pending activation is claimed
+        expect($result['writes'])->toBe([
+            'bedrock_autoloader',
+            'bedrock_autoloader_new_plugins',
+            'bedrock_autoloader',
+            'bedrock_autoloader_new_plugins',
+        ]);
+        expect($result['activated'])->toBe(['b/b.php']);
+        expect($result['headerReads'])->toBe(0);
+        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
+        expect(WordPress::$autoload['bedrock_autoloader'])->toBe(! $multisite);
+        expect(request($dir)['writes'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('keeps another server\'s plugin while moving a cache from the previous version', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        $cache = WordPress::$options['bedrock_autoloader'];
+        unset($cache['new']);
+        WordPress::$options['bedrock_autoloader'] = $cache;
+        WordPress::$autoload['bedrock_autoloader'] = false;
+        writeFile($dir, 'n/n.php', plugin('N'));
+
+        WordPress::$onHeaderRead = function (): void {
+            WordPress::$onHeaderRead = null;
+            WordPress::$options['bedrock_autoloader']['plugins']['x/x.php'] = ['Name' => 'X'];
+            WordPress::$options['bedrock_autoloader']['seen']['x/x.php'] = time();
+        };
+        request($dir);
+
+        expect(array_keys(WordPress::$options['bedrock_autoloader']['plugins']))->toBe([
+            'a/a.php',
+            'n/n.php',
+            'x/x.php',
+        ]);
+    });
+
+    it('keeps pending activations from the previous version that are still filtered out', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir);
+        $cache = WordPress::$options['bedrock_autoloader'];
+        unset($cache['new']);
+        WordPress::$options['bedrock_autoloader'] = $cache;
+        WordPress::$options['bedrock_autoloader_new_plugins'] = ['b/b.php' => ['Name' => 'B']];
+
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['a/a.php']);
+        });
+
+        expect(WordPress::$options['bedrock_autoloader']['new'])->toBe(['b/b.php']);
+        expect(request($dir)['activated'])->toBe(['b/b.php']);
+    });
+});
+
+describe('pending activations', function () {
+    it('keeps pending activations in order', function () {
+        $dir = muPlugins(['b/b.php' => plugin('B')]);
+        $withoutB = function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        };
+        request($dir, $withoutB);
+        writeFile($dir, 'a/a.php', plugin('A'));
+
+        request($dir, $withoutB);
+
+        expect(WordPress::$options['bedrock_autoloader']['new'])->toBe(['a/a.php', 'b/b.php']);
+    });
+
+    it('ignores malformed pending activations', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        WordPress::$options['bedrock_autoloader']['new'] = [['a/a.php'], 5, 'a/a.php', 'a/a.php'];
+        unset(WordPress::$options['bedrock_autoloader_new_plugins']);
+
+        expect(request($dir)['activated'])->toBe(['a/a.php']);
+        expect(WordPress::$options['bedrock_autoloader']['new'])->toBe([]);
+    });
+});
+
+describe('servers running the previous version', function () {
+    it('keeps a pending activation when one of them rewrites the cache', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['a/a.php']);
+        });
+        // The previous version writes the cache without pending activations
+        unset(WordPress::$options['bedrock_autoloader']['new']);
+
+        expect(request($dir)['activated'])->toBe(['b/b.php']);
+        expect(request($dir)['activated'])->toBe([]);
+    });
+
+    it('does not fire an activation one of them has already fired', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['a/a.php']);
+        });
+        WordPress::$options['bedrock_autoloader_new_plugins'] = [];
+
+        expect(request($dir)['activated'])->toBe([]);
+    });
+
+    it('does not fire an activation one of them fires during this request', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+
+        $result = request($dir, function () {
+            add_action(
+                'init',
+                function (): void {
+                    WordPress::$options['bedrock_autoloader_new_plugins'] = [];
+                },
+                -1,
+            );
+        });
+
+        expect($result['activated'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('keeps their option in step, so rolling back to it fires nothing again', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A'), 'b/b.php' => plugin('B')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => ['a/a.php']);
+        });
+
+        expect(array_keys(WordPress::$options['bedrock_autoloader_new_plugins']))->toBe(['b/b.php']);
+        expect(WordPress::$options['bedrock_autoloader_new_plugins']['b/b.php']['Name'])->toBe('B');
+
+        request($dir);
+
+        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
 });
 
 describe('earlier versions', function () {
@@ -841,7 +1012,7 @@ describe('activation hooks', function () {
             add_action(
                 'init',
                 function () use (&$pendingDuringInit) {
-                    $pendingDuringInit = get_site_option('bedrock_autoloader_new_plugins');
+                    $pendingDuringInit = WordPress::$options['bedrock_autoloader']['new'];
                 },
                 1,
             );
@@ -859,7 +1030,20 @@ describe('activation hooks', function () {
         $autoloader->pluginHooks();
 
         expect(WordPress::$actions)->toBe(['init']);
-        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toHaveKey('a/a.php');
+        expect(WordPress::$options['bedrock_autoloader']['new'])->toBe(['a/a.php']);
+    });
+
+    it('fires nothing when markLoaded() is called without boot()', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        });
+        WordPress::newRequest();
+
+        (new Autoloader($dir))->markLoaded();
+        do_action('init');
+
+        expect(WordPress::$actions)->toBe(['init']);
     });
 
     it('fires once when markLoaded() is called twice', function () {
@@ -887,7 +1071,7 @@ describe('activation hooks as plugins come and go', function () {
         passTime(86_400);
         request($dir);
 
-        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
+        expect(WordPress::$options['bedrock_autoloader']['new'])->toBe([]);
     });
 
     it('fires again for a plugin that comes back after a day', function () {
@@ -938,7 +1122,7 @@ describe('activation hooks as plugins come and go', function () {
             add_action(
                 'init',
                 function (): void {
-                    WordPress::$options['bedrock_autoloader_new_plugins'] = [];
+                    WordPress::$options['bedrock_autoloader']['new'] = [];
                 },
                 -1,
             );
