@@ -45,7 +45,8 @@ final class WordPress
 
     public static bool $multisite = false;
 
-    public static string $screen = 'plugins';
+    /** The current admin screen's base, or null where there's no current screen */
+    public static ?string $screen = 'plugins';
 
     public static bool $canActivatePlugins = true;
 
@@ -324,9 +325,9 @@ function is_multisite(): bool
     return WordPress::$multisite;
 }
 
-function get_current_screen(): object
+function get_current_screen(): ?object
 {
-    return (object) ['base' => WordPress::$screen];
+    return WordPress::$screen === null ? null : (object) ['base' => WordPress::$screen];
 }
 
 function current_user_can(string $capability): bool

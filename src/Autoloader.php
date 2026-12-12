@@ -143,7 +143,8 @@ class Autoloader
         $screen = get_current_screen();
         $current = is_multisite() ? 'plugins-network' : 'plugins';
 
-        if ($screen->base !== $current || $type !== 'mustuse' || ! current_user_can('activate_plugins')) {
+        // The list table can be built where there's no current screen.
+        if ($screen?->base !== $current || $type !== 'mustuse' || ! current_user_can('activate_plugins')) {
             return $show;
         }
 
@@ -266,9 +267,16 @@ class Autoloader
      */
     private function findCandidates(): array
     {
+        // Match characters glob() treats as special in the directory itself
+        // literally. Windows ignores backslash escapes, so there each wildcard
+        // goes in a class of its own instead (e.g. "[[]").
+        $dir = DIRECTORY_SEPARATOR === '\\'
+            ? preg_replace('/[*?[]/', '[$0]', $this->muPluginDir)
+            : addcslashes($this->muPluginDir, '\\*?[');
+
         return array_map(
             fn ($file) => basename(dirname($file)) . '/' . basename($file),
-            glob($this->muPluginDir . '/*/*.php', GLOB_NOSORT) ?: [],
+            glob($dir . '/*/*.php', GLOB_NOSORT) ?: [],
         );
     }
 
@@ -430,10 +438,20 @@ class Autoloader
     private function storedCache(): array
     {
         $cache = is_multisite() ? get_site_option('bedrock_autoloader') : get_option('bedrock_autoloader');
+        $cache = is_array($cache) ? $cache : [];
         $normalized = [];
 
         foreach (['plugins', 'seen', 'sizes', 'ignored'] as $key) {
             $normalized[$key] = is_array($cache[$key] ?? null) ? $cache[$key] : [];
+        }
+
+        // Times are written as integers; anything else is treated as missing.
+        $normalized['seen'] = array_filter($normalized['seen'], is_int(...));
+
+        foreach (['sizes', 'ignored'] as $key) {
+            $normalized[$key] = array_map(static fn ($times) => (
+                is_array($times) ? array_filter($times, is_int(...)) : []
+            ), $normalized[$key]);
         }
 
         $normalized['new'] = is_array($cache['new'] ?? null)
