@@ -86,6 +86,28 @@ final class WordPress
     /**
      * Start a new request: hooks and counters reset, options persist.
      */
+    /**
+     * Like the database update in update_option(): no rows change when the
+     * stored value is already the same, and then core leaves its cached copy alone.
+     */
+    public static function changeStored(string $option, mixed $value): bool
+    {
+        if (self::$beforeDatabaseWrite !== null) {
+            (self::$beforeDatabaseWrite)($option);
+        }
+
+        if (
+            array_key_exists($option, self::$options)
+            && maybe_serialize(self::$options[$option]) === maybe_serialize($value)
+        ) {
+            return false;
+        }
+
+        self::$options[$option] = $value;
+
+        return true;
+    }
+
     public static function newRequest(): void
     {
         self::$hooks = [];
@@ -185,11 +207,10 @@ function get_option(string $option, mixed $default = false): mixed
  */
 function update_option(string $option, mixed $value, ?bool $autoload = null): bool
 {
-    if (get_option($option, null) === $value) {
+    if (get_option($option, null) === $value || ! WordPress::changeStored($option, $value)) {
         return false;
     }
 
-    WordPress::$options[$option] = $value;
     WordPress::$autoload[$option] = $autoload ?? WordPress::$autoload[$option] ?? true;
     WordPress::$writes[] = $option;
 
@@ -263,11 +284,10 @@ function update_site_option(string $option, mixed $value): bool
         return update_option($option, $value, false);
     }
 
-    if (get_site_option($option, null) === $value) {
+    if (get_site_option($option, null) === $value || ! WordPress::changeStored($option, $value)) {
         return false;
     }
 
-    WordPress::$options[$option] = $value;
     WordPress::$writes[] = $option;
     WordPress::$objectCache["site-options|1:{$option}"] = $value;
     unset(WordPress::$objectCache['site-options|1:notoptions'][$option]);

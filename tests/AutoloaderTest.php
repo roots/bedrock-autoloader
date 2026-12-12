@@ -604,21 +604,47 @@ describe('servers writing the same cache at once, retrying', function () {
         expect(WordPress::$options['bedrock_autoloader']['seen'])->toHaveKey('x/x.php');
     });
 
-    it('drops the cached copy it wrote over from a persistent object cache', function (bool $multisite) {
+    it('keeps a new plugin pending when another server writes first', function (bool $multisite) {
         WordPress::$multisite = $multisite;
-        WordPress::$persistentObjectCache = true;
         $dir = muPlugins(['a/a.php' => plugin('A')]);
         request($dir);
         writeFile($dir, 'n/n.php', plugin('N'));
 
-        $added = request($dir);
-        $later = request($dir);
+        $result = request($dir, function () {
+            WordPress::$beforeDatabaseWrite = function (): void {
+                WordPress::$beforeDatabaseWrite = null;
+                WordPress::$options['bedrock_autoloader']['seen']['x/x.php'] = time();
+            };
+        });
 
-        expect($added['activated'])->toBe(['n/n.php']);
-        expect($later['loaded'])->toBe(['a/a.php', 'n/n.php']);
-        expect($later['headerReads'])->toBe(0);
-        expect($later['writes'])->toBe([]);
+        expect($result['activated'])->toBe(['n/n.php']);
     })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('neither retries nor fires an activation when the database refuses the write', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        });
+        $GLOBALS['wpdb']->refuseUpdates = true;
+        $GLOBALS['wpdb']->updates = 0;
+
+        $result = request($dir);
+
+        expect($result['activated'])->toBe([]);
+        expect($GLOBALS['wpdb']->updates)->toBe(1);
+    });
+
+    it('does not retry a save the database refuses', function () {
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+        $GLOBALS['wpdb']->refuseUpdates = true;
+        $GLOBALS['wpdb']->updates = 0;
+
+        request($dir);
+
+        expect($GLOBALS['wpdb']->updates)->toBe(1);
+    });
 
     it('gives up writing after a few tries and writes on a later request', function () {
         $dir = muPlugins(['a/a.php' => plugin('A')]);
@@ -639,6 +665,56 @@ describe('servers writing the same cache at once, retrying', function () {
         expect(request($dir)['writes'])->toBe(['bedrock_autoloader']);
         expect(WordPress::$options['bedrock_autoloader']['ignored'])->toHaveKey('a/helpers.php');
     });
+});
+
+describe('servers sharing a persistent object cache', function () {
+    it('drops the cached copy it wrote over from a persistent object cache', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        WordPress::$persistentObjectCache = true;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+
+        $added = request($dir);
+        $later = request($dir);
+
+        expect($added['activated'])->toBe(['n/n.php']);
+        expect($later['loaded'])->toBe(['a/a.php', 'n/n.php']);
+        expect($later['headerReads'])->toBe(0);
+        expect($later['writes'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+
+    it('heals a stale copy in a persistent object cache', function (bool $multisite, Closure $putBack) {
+        WordPress::$multisite = $multisite;
+        WordPress::$persistentObjectCache = true;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        $stale = WordPress::$options['bedrock_autoloader'];
+        writeFile($dir, 'n/n.php', plugin('N'));
+        request($dir);
+
+        // A core write of another option can put back a copy read before this one was written
+        $putBack($stale);
+
+        request($dir);
+        $later = request($dir);
+
+        expect($later['headerReads'])->toBe(0);
+        expect($later['writes'])->toBe([]);
+    })->with([
+        'single site' => [
+            false,
+            static function (array $stale): void {
+                WordPress::$objectCache['options|alloptions']['bedrock_autoloader'] = $stale;
+            },
+        ],
+        'multisite' => [
+            true,
+            static function (array $stale): void {
+                WordPress::$objectCache['site-options|1:bedrock_autoloader'] = $stale;
+            },
+        ],
+    ]);
 });
 
 describe('servers with different plugins', function () {
@@ -911,6 +987,34 @@ describe('servers running the previous version', function () {
 
         request($dir);
 
+        expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
+    })->with(['single site' => [false], 'multisite' => [true]]);
+});
+
+describe('servers running the previous version at the same time', function () {
+    it('keeps their option in step when one of them writes the same value meanwhile', function (bool $multisite) {
+        WordPress::$multisite = $multisite;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir);
+        writeFile($dir, 'n/n.php', plugin('N'));
+
+        // Another server writes the same pending activation to it just before this one does,
+        // so this one's write changes nothing in the database
+        $result = request($dir, function () {
+            WordPress::$beforeDatabaseWrite = function (string $option): void {
+                if ($option !== 'bedrock_autoloader_new_plugins') {
+                    return;
+                }
+
+                WordPress::$beforeDatabaseWrite = null;
+                WordPress::$options[$option] = array_intersect_key(
+                    WordPress::$options['bedrock_autoloader']['plugins'],
+                    ['n/n.php' => true],
+                );
+            };
+        });
+
+        expect($result['activated'])->toBe(['n/n.php']);
         expect(WordPress::$options['bedrock_autoloader_new_plugins'])->toBe([]);
     })->with(['single site' => [false], 'multisite' => [true]]);
 });

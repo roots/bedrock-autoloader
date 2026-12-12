@@ -385,13 +385,14 @@ class Autoloader
     private function save(array $pluginSizes, array $ignoredSizes)
     {
         $attempts = 0;
+        $known = $this->cache['plugins'];
 
         do {
             $stored = $this->freshCache();
 
             // New to every server: neither stored now nor when this request started,
             // so a plugin another server's write dropped meanwhile isn't new again
-            $new = array_diff_key($this->localPlugins, $stored['plugins'], $this->cache['plugins']);
+            $new = array_diff_key($this->localPlugins, $stored['plugins'], $known);
 
             [$plugins, $seen] = $this->report(array_merge($stored['plugins'], $this->localPlugins), $stored['seen']);
 
@@ -408,7 +409,7 @@ class Autoloader
                 'ignored' => $this->rememberSizes($stored['ignored'], $ignoredSizes, $pluginSizes),
                 'new' => $pending,
             ];
-        } while (! $this->store($this->cache, $stored['raw']) && ++$attempts < self::WRITE_ATTEMPTS);
+        } while ($this->store($this->cache, $stored['raw']) === false && ++$attempts < self::WRITE_ATTEMPTS);
     }
 
     /**
@@ -526,9 +527,9 @@ class Autoloader
      *
      * @param  array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>}  $cache
      * @param  string|null  $raw  The stored form it was read from, see freshCache()
-     * @return bool Whether it was written, or already stored
+     * @return bool|null Whether it was written or already stored, or null if the database refused it
      */
-    private function store(array $cache, ?string $raw): bool
+    private function store(array $cache, ?string $raw): ?bool
     {
         global $wpdb;
 
@@ -567,16 +568,23 @@ class Autoloader
                     $raw,
                 ));
 
-            // Another server wrote the cache since it was read
-            if (! $updated) {
-                return false;
+            // Another server wrote the cache since it was read, or the database refused it
+            if ($updated !== 1) {
+                return $updated === 0 ? false : null;
             }
+        }
 
-            // Autoloaded on single site, so it's cached with the other autoloaded options
+        // Also when it was already stored, since this request may have started from a stale copy.
+        // Autoloaded on single site, so it's cached with the other autoloaded options.
+        if ($raw !== null) {
             wp_cache_delete("{$network}:bedrock_autoloader", 'site-options');
             wp_cache_delete('alloptions', 'options');
         }
 
+        // Core leaves its cached copy alone if the database already has this value,
+        // so a stale one could keep it from writing at all
+        wp_cache_delete("{$network}:bedrock_autoloader_new_plugins", 'site-options');
+        wp_cache_delete('bedrock_autoloader_new_plugins', 'options');
         update_site_option('bedrock_autoloader_new_plugins', array_intersect_key(
             $cache['plugins'],
             array_flip($cache['new']),
@@ -614,11 +622,14 @@ class Autoloader
 
             $stored['new'] = array_values(array_diff($stored['new'], $activate));
 
-            if ($this->store($stored, $stored['raw'])) {
-                foreach ($activate as $plugin_file) {
-                    do_action('activate_' . $plugin_file);
-                }
+            $claimed = $this->store($stored, $stored['raw']);
 
+            // Fired only if this server's write claimed them, and not retried if the database refused it
+            foreach ($claimed ? $activate : [] as $plugin_file) {
+                do_action('activate_' . $plugin_file);
+            }
+
+            if ($claimed !== false) {
                 return;
             }
         }

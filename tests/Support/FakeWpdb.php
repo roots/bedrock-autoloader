@@ -13,6 +13,12 @@ final class FakeWpdb
 
     public string $sitemeta = 'wp_sitemeta';
 
+    /** Whether updates fail, like they do when the value isn't valid in the column's charset */
+    public bool $refuseUpdates = false;
+
+    /** Updates run, including those that changed nothing */
+    public int $updates = 0;
+
     /**
      * @return string The query and its arguments, for get_var() and query()
      */
@@ -73,6 +79,12 @@ final class FakeWpdb
 
         if (WordPress::$beforeDatabaseWrite !== null) {
             (WordPress::$beforeDatabaseWrite)($option);
+        }
+
+        $this->updates++;
+
+        if ($this->refuseUpdates) {
+            return false;
         }
 
         if (! array_key_exists($option, WordPress::$options) || $this->stored($option) !== $raw) {
