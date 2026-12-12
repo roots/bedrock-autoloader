@@ -80,6 +80,50 @@ describe('boot', function () {
     });
 });
 
+describe('mu-plugins directory', function () {
+    it('finds plugins in a directory whose path has glob wildcards in it', function () {
+        $dir = muPlugins([]) . '/release [1] *?';
+        mkdir($dir);
+        writeFile($dir, 'a/a.php', plugin('A'));
+        // Would match "release [1] *?" too if the wildcards weren't taken literally
+        writeFile(dirname($dir), 'release 1 x!/b/b.php', plugin('B'));
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php']);
+    });
+
+    it('finds plugins in a directory whose path has a backslash in it', function () {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('Windows paths use backslashes as separators');
+        }
+
+        $dir = muPlugins([]) . '/a\\b';
+        mkdir($dir);
+        writeFile($dir, 'a/a.php', plugin('A'));
+        writeFile(dirname($dir), 'ab/b/b.php', plugin('B'));
+
+        expect(request($dir)['loaded'])->toBe(['a/a.php']);
+    });
+
+    it('finds plugins in a directory whose parent can be entered but not listed', function () {
+        if (function_exists('posix_getuid') && posix_getuid() === 0) {
+            $this->markTestSkipped('root can list any directory');
+        }
+
+        // Taken as a pattern, "release*" can only be matched by listing $base
+        $base = muPlugins([]);
+        $dir = "{$base}/release*/mu-plugins";
+        mkdir($dir, recursive: true);
+        writeFile($dir, 'a/a.php', plugin('A'));
+        chmod($base, 0o311);
+
+        try {
+            expect(request($dir)['loaded'])->toBe(['a/a.php']);
+        } finally {
+            chmod($base, 0o755);
+        }
+    });
+});
+
 describe('cache', function () {
     it('does not go back to the database for a file that keeps changing', function () {
         $dir = muPlugins(['a/a.php' => plugin('A'), 'a/debug.log.php' => "<?php\n"]);
@@ -161,7 +205,9 @@ describe('cache', function () {
 
         expect(request($dir)['loaded'])->toBe(['a/a.php', 'b/b.php']);
     });
+});
 
+describe('malformed caches', function () {
     it('rebuilds a malformed cache', function (mixed $cache) {
         $dir = muPlugins(['a/a.php' => plugin('A')]);
         WordPress::$options['bedrock_autoloader'] = $cache;
@@ -171,6 +217,15 @@ describe('cache', function () {
     })->with([
         'empty array' => [[]],
         'boolean' => [true],
+        'string' => ['a:1:{'],
+        'object' => [(object) ['plugins' => []]],
+        'only a count' => [['count' => 1]],
+        'objects for times' => [[
+            'plugins' => ['a/a.php' => ['Name' => 'A']],
+            'seen' => ['a/a.php' => new stdClass()],
+            'sizes' => ['a/a.php' => [1 => new stdClass()]],
+            'ignored' => ['a/b.php' => [1 => [2]]],
+        ]],
         'null plugins' => [['plugins' => null, 'count' => 0]],
     ]);
 });
@@ -1161,7 +1216,7 @@ describe('admin plugin list', function () {
         expect(array_column($GLOBALS['plugins']['mustuse'], 'Name'))->toBe(['A *']);
     });
 
-    it('leaves other screens, plugin types, and users alone', function (string $screen, string $type, bool $can) {
+    it('leaves other screens, plugin types, and users alone', function (?string $screen, string $type, bool $can) {
         $dir = muPlugins(['a/a.php' => plugin('A')]);
         WordPress::$screen = $screen;
         WordPress::$canActivatePlugins = $can;
@@ -1170,6 +1225,7 @@ describe('admin plugin list', function () {
         expect($GLOBALS)->not->toHaveKey('plugins');
     })->with([
         'another screen' => ['dashboard', 'mustuse', true],
+        'no current screen' => [null, 'mustuse', true],
         'drop-ins' => ['plugins', 'dropins', true],
         'user who cannot activate plugins' => ['plugins', 'mustuse', false],
     ]);
