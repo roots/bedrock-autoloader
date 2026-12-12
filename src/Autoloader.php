@@ -568,8 +568,9 @@ class Autoloader
                     $raw,
                 ));
 
-            // Another server wrote the cache since it was read, or the database refused it
-            if ($updated !== 1) {
+            // Another server wrote the cache since it was read, or the database refused it.
+            // More than one row is fine: sitemeta has no unique key, so it can hold duplicates.
+            if (! $updated) {
                 return $updated === 0 ? false : null;
             }
         }

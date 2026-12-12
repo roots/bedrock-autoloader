@@ -16,6 +16,9 @@ final class FakeWpdb
     /** Whether updates fail, like they do when the value isn't valid in the column's charset */
     public bool $refuseUpdates = false;
 
+    /** Rows holding the option, like duplicates in sitemeta, which has no unique key */
+    public int $rows = 1;
+
     /** Updates run, including those that changed nothing */
     public int $updates = 0;
 
@@ -98,7 +101,7 @@ final class FakeWpdb
             WordPress::$autoload[$option] = $autoload;
         }
 
-        return 1;
+        return $this->rows;
     }
 
     private function stored(string $option): string

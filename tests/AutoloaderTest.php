@@ -620,6 +620,17 @@ describe('servers writing the same cache at once, retrying', function () {
         expect($result['activated'])->toBe(['n/n.php']);
     })->with(['single site' => [false], 'multisite' => [true]]);
 
+    it('fires an activation when its write updates duplicate rows', function () {
+        WordPress::$multisite = true;
+        $dir = muPlugins(['a/a.php' => plugin('A')]);
+        request($dir, function () {
+            add_filter('bedrock_autoloader_load_plugins', static fn (): array => []);
+        });
+        $GLOBALS['wpdb']->rows = 2;
+
+        expect(request($dir)['activated'])->toBe(['a/a.php']);
+    });
+
     it('neither retries nor fires an activation when the database refuses the write', function () {
         $dir = muPlugins(['a/a.php' => plugin('A')]);
         request($dir, function () {
