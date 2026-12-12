@@ -32,6 +32,9 @@ class Autoloader
      * - sizes: when each known size of each plugin file was remembered,
      *   keyed by relative path, then by size
      * - ignored: the same for files without a plugin header
+     * - new: plugins waiting for their activation hooks, as relative paths
+     *
+     * On single site it's autoloaded, so reading it costs no query.
      */
     private $cache;
 
@@ -92,7 +95,7 @@ class Autoloader
         // because discovery used to run on every request. Keep loading it.
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
 
-        $this->cache = $this->normalize(get_site_option('bedrock_autoloader'));
+        $this->cache = $this->storedCache();
         $this->scan();
 
         $filtered = apply_filters(
@@ -211,8 +214,9 @@ class Autoloader
             fn ($file) => (int) ($this->cache['seen'][$file] ?? 0) <= $stale,
         );
 
-        // A plugin new to the cache has not been reported either
-        if ($sizes === [] && $unreported === []) {
+        // A plugin new to the cache has not been reported either, and a cache
+        // from an earlier version has no pending activations yet
+        if ($sizes === [] && $unreported === [] && $this->cache['new'] !== null) {
             return;
         }
 
@@ -365,7 +369,7 @@ class Autoloader
      */
     private function save(array $pluginSizes, array $ignoredSizes)
     {
-        $stored = $this->normalize($this->freshOption('bedrock_autoloader'));
+        $stored = $this->freshCache();
 
         // New to every server: neither stored now nor when this request started,
         // so a plugin another server's write dropped meanwhile isn't new again
@@ -376,25 +380,17 @@ class Autoloader
         ksort($plugins);
         ksort($seen);
 
+        $pending = array_intersect(array_unique([...$stored['new'], ...array_keys($new)]), array_keys($plugins));
+        sort($pending);
+
         $this->cache = [
             'plugins' => $plugins,
-            'count' => $this->countPluginDirs($plugins),
             'seen' => $seen,
             'sizes' => $this->rememberSizes($stored['sizes'], $pluginSizes, $ignoredSizes),
             'ignored' => $this->rememberSizes($stored['ignored'], $ignoredSizes, $pluginSizes),
+            'new' => $pending,
         ];
-        update_site_option('bedrock_autoloader', $this->cache);
-
-        // Pending activations change only when plugins are added or dropped
-        if ($new === [] && array_diff_key($stored['plugins'], $plugins) === []) {
-            return;
-        }
-
-        $pending = $this->freshOption('bedrock_autoloader_new_plugins');
-        update_site_option('bedrock_autoloader_new_plugins', array_intersect_key(
-            array_merge(is_array($pending) ? $pending : [], $new),
-            $plugins,
-        ));
+        $this->store($this->cache);
     }
 
     /**
@@ -426,40 +422,97 @@ class Autoloader
     }
 
     /**
-     * Fill in what's missing or malformed in a stored cache.
+     * Read the cache, filling in what's missing or malformed.
      *
-     * @return array{plugins: array, seen: array, sizes: array, ignored: array}
+     * @return array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>|null}
+     *               new is null in a cache from an earlier version
      */
-    private function normalize(mixed $cache): array
+    private function storedCache(): array
     {
+        $cache = is_multisite() ? get_site_option('bedrock_autoloader') : get_option('bedrock_autoloader');
         $normalized = [];
 
         foreach (['plugins', 'seen', 'sizes', 'ignored'] as $key) {
             $normalized[$key] = is_array($cache[$key] ?? null) ? $cache[$key] : [];
         }
 
+        $normalized['new'] = is_array($cache['new'] ?? null)
+            ? array_values(array_unique(array_filter($cache['new'], is_string(...))))
+            : null;
+
         return $normalized;
     }
 
     /**
-     * Read an option as stored now, rather than as cached earlier in this request.
+     * Read the cache as stored now, rather than as cached earlier in this request.
      *
-     * Single site options are kept out of autoloaded options by
-     * update_site_option(), so dropping the cached copy is enough.
+     * Earlier versions keep pending activations in an option of their own,
+     * which is kept in step with the cache so servers running them during a
+     * rolling deploy or after a rollback neither lose pending activations
+     * nor fire them again. It's read here, along with the cache, and wins:
+     * a cache they wrote has no pending activations of its own, and one they
+     * fired is no longer in their option.
+     *
+     * @return array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>}
      */
-    private function freshOption(string $option): mixed
+    private function freshCache(): array
     {
         $network = get_current_network_id();
+        [$group, $keys] = is_multisite()
+            ? [
+                'site-options',
+                ["{$network}:notoptions", "{$network}:bedrock_autoloader", "{$network}:bedrock_autoloader_new_plugins"],
+            ]
+            : ['options', ['alloptions', 'notoptions', 'bedrock_autoloader', 'bedrock_autoloader_new_plugins']];
 
-        wp_cache_delete("{$network}:notoptions", 'site-options');
-        wp_cache_delete("{$network}:{$option}", 'site-options');
-
-        if (! is_multisite()) {
-            wp_cache_delete($option, 'options');
-            wp_cache_delete('notoptions', 'options');
+        foreach ($keys as $key) {
+            wp_cache_delete($key, $group);
         }
 
-        return get_site_option($option);
+        $cache = $this->storedCache();
+        $legacy = get_site_option('bedrock_autoloader_new_plugins');
+
+        if (! is_array($legacy)) {
+            $cache['new'] ??= [];
+
+            return $cache;
+        }
+
+        $legacy = array_map(strval(...), array_keys($legacy));
+        $cache['new'] = array_values($cache['new'] === null ? $legacy : array_intersect($cache['new'], $legacy));
+
+        return $cache;
+    }
+
+    /**
+     * Write the cache, along with what earlier versions read: the number of
+     * plugin directories, and pending activations in their own option.
+     *
+     * @param  array{plugins: array, seen: array, sizes: array, ignored: array, new: array<string>}  $cache
+     */
+    private function store(array $cache)
+    {
+        $cache = [
+            'plugins' => $cache['plugins'],
+            'count' => count(array_unique(array_map(dirname(...), array_keys($cache['plugins'])))),
+            'seen' => $cache['seen'],
+            'sizes' => $cache['sizes'],
+            'ignored' => $cache['ignored'],
+            'new' => $cache['new'],
+        ];
+
+        if (is_multisite()) {
+            update_site_option('bedrock_autoloader', $cache);
+        }
+
+        if (! is_multisite()) {
+            update_option('bedrock_autoloader', $cache, true);
+        }
+
+        update_site_option('bedrock_autoloader_new_plugins', array_intersect_key(
+            $cache['plugins'],
+            array_flip($cache['new']),
+        ));
     }
 
     /**
@@ -477,41 +530,23 @@ class Autoloader
             return;
         }
 
-        $pending = get_site_option('bedrock_autoloader_new_plugins', []);
-
-        if (! is_array($pending) || array_intersect(array_keys($pending), $this->loadedPluginEntryPoints) === []) {
+        if (array_intersect($this->cache['new'] ?? [], $this->loadedPluginEntryPoints) === []) {
             return;
         }
 
-        $pending = $this->freshOption('bedrock_autoloader_new_plugins');
-        $pending = is_array($pending) ? $pending : [];
-        $activate = array_values(array_intersect(array_keys($pending), $this->loadedPluginEntryPoints));
+        $stored = $this->freshCache();
+        $activate = array_values(array_intersect($stored['new'], $this->loadedPluginEntryPoints));
 
         if ($activate === []) {
             return;
         }
 
-        update_site_option('bedrock_autoloader_new_plugins', array_diff_key($pending, array_flip($activate)));
+        $stored['new'] = array_values(array_diff($stored['new'], $activate));
+        $this->store($stored);
 
         foreach ($activate as $plugin_file) {
             do_action('activate_' . $plugin_file);
         }
-    }
-
-    /**
-     * Count unique top-level plugin directories from a plugin map.
-     *
-     * @param  array  $plugins  Plugin data keyed by relative path
-     * @return int Number of unique plugin directories
-     */
-    private function countPluginDirs(array $plugins)
-    {
-        $dirs = [];
-        foreach (array_keys($plugins) as $entryPoint) {
-            $dirs[dirname($entryPoint)] = true;
-        }
-
-        return count($dirs);
     }
 
     /**

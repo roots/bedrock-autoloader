@@ -17,6 +17,9 @@ final class WordPress
     /** @var array<string, mixed> Options as stored in the database */
     public static array $options = [];
 
+    /** @var array<string, bool> Whether each single site option is autoloaded, as stored in the database */
+    public static array $autoload = [];
+
     /** @var array<string, mixed> The object cache for the current request, keyed by "group|key" */
     public static array $objectCache = [];
 
@@ -55,6 +58,7 @@ final class WordPress
     public static function reset(): void
     {
         self::$options = [];
+        self::$autoload = [];
         self::$admin = false;
         self::$multisite = false;
         self::$screen = 'plugins';
@@ -114,50 +118,161 @@ final class WordPress
 }
 
 /**
- * Like WordPress, an option is read from the database once per request and
- * then served from the object cache, using the same groups and keys, until
- * wp_cache_delete() drops it. Missing options are cached as "notoptions".
+ * Like WordPress, autoloaded options are read from the database together, as
+ * "alloptions", the first time any option is needed in a request. Any other
+ * option is read on its own once per request. Both are then served from the
+ * object cache until wp_cache_delete() drops them. Missing options are cached
+ * as "notoptions".
  */
-function get_site_option(string $option, mixed $default = false): mixed
+function wp_load_alloptions(): array
+{
+    if (! array_key_exists('options|alloptions', WordPress::$objectCache)) {
+        WordPress::$optionReads[] = 'alloptions';
+        WordPress::$objectCache['options|alloptions'] = array_intersect_key(
+            WordPress::$options,
+            array_filter(WordPress::$autoload),
+        );
+    }
+
+    return WordPress::$objectCache['options|alloptions'];
+}
+
+function get_option(string $option, mixed $default = false): mixed
 {
     $cache = &WordPress::$objectCache;
-    [$key, $notOptions] = WordPress::$multisite
-        ? ["site-options|1:{$option}", 'site-options|1:notoptions']
-        : ["options|{$option}", 'options|notoptions'];
+    $alloptions = wp_load_alloptions();
 
-    if (isset($cache['site-options|1:notoptions'][$option]) || isset($cache[$notOptions][$option])) {
+    if (isset($cache['options|notoptions'][$option])) {
         return $default;
     }
 
-    if (array_key_exists($key, $cache)) {
-        return $cache[$key];
+    if (array_key_exists($option, $alloptions)) {
+        return $alloptions[$option];
+    }
+
+    if (array_key_exists("options|{$option}", $cache)) {
+        return $cache["options|{$option}"];
     }
 
     WordPress::$optionReads[] = $option;
 
     if (! array_key_exists($option, WordPress::$options)) {
-        $cache[$notOptions][$option] = true;
+        $cache['options|notoptions'][$option] = true;
 
         return $default;
     }
 
-    return $cache[$key] = WordPress::$options[$option];
+    return $cache["options|{$option}"] = WordPress::$options[$option];
+}
+
+/**
+ * Like WordPress, a value equal to the cached one isn't written, so neither
+ * is a change of autoload alone.
+ */
+function update_option(string $option, mixed $value, ?bool $autoload = null): bool
+{
+    if (get_option($option, null) === $value) {
+        return false;
+    }
+
+    WordPress::$options[$option] = $value;
+    WordPress::$autoload[$option] = $autoload ?? WordPress::$autoload[$option] ?? true;
+    WordPress::$writes[] = $option;
+
+    $cache = &WordPress::$objectCache;
+    unset($cache['options|notoptions'][$option], $cache["options|{$option}"], $cache['options|alloptions'][$option]);
+
+    if (WordPress::$autoload[$option]) {
+        wp_load_alloptions();
+        $cache['options|alloptions'][$option] = $value;
+    }
+
+    if (! WordPress::$autoload[$option]) {
+        $cache["options|{$option}"] = $value;
+    }
+
+    return true;
+}
+
+function delete_option(string $option): bool
+{
+    if (! array_key_exists($option, WordPress::$options)) {
+        return false;
+    }
+
+    unset(
+        WordPress::$options[$option],
+        WordPress::$autoload[$option],
+        WordPress::$objectCache["options|{$option}"],
+        WordPress::$objectCache['options|alloptions'][$option],
+    );
+    WordPress::$writes[] = "delete:{$option}";
+
+    return true;
+}
+
+/**
+ * Like WordPress, network options are site options on single site, stored
+ * with autoload off. On multisite they're read once per request and then
+ * served from the object cache.
+ */
+function get_site_option(string $option, mixed $default = false): mixed
+{
+    if (! WordPress::$multisite) {
+        return get_option($option, $default);
+    }
+
+    $cache = &WordPress::$objectCache;
+
+    if (isset($cache['site-options|1:notoptions'][$option])) {
+        return $default;
+    }
+
+    if (array_key_exists("site-options|1:{$option}", $cache)) {
+        return $cache["site-options|1:{$option}"];
+    }
+
+    WordPress::$optionReads[] = $option;
+
+    if (! array_key_exists($option, WordPress::$options)) {
+        $cache['site-options|1:notoptions'][$option] = true;
+
+        return $default;
+    }
+
+    return $cache["site-options|1:{$option}"] = WordPress::$options[$option];
 }
 
 function update_site_option(string $option, mixed $value): bool
 {
-    // Like WordPress, a value equal to the cached one isn't written.
+    if (! WordPress::$multisite) {
+        return update_option($option, $value, false);
+    }
+
     if (get_site_option($option, null) === $value) {
         return false;
     }
 
     WordPress::$options[$option] = $value;
     WordPress::$writes[] = $option;
-    WordPress::$objectCache[WordPress::$multisite ? "site-options|1:{$option}" : "options|{$option}"] = $value;
-    unset(
-        WordPress::$objectCache['site-options|1:notoptions'][$option],
-        WordPress::$objectCache['options|notoptions'][$option],
-    );
+    WordPress::$objectCache["site-options|1:{$option}"] = $value;
+    unset(WordPress::$objectCache['site-options|1:notoptions'][$option]);
+
+    return true;
+}
+
+function delete_site_option(string $option): bool
+{
+    if (! WordPress::$multisite) {
+        return delete_option($option);
+    }
+
+    if (! array_key_exists($option, WordPress::$options)) {
+        return false;
+    }
+
+    unset(WordPress::$options[$option], WordPress::$objectCache["site-options|1:{$option}"]);
+    WordPress::$writes[] = "delete:{$option}";
 
     return true;
 }
